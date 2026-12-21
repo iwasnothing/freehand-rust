@@ -1,0 +1,10 @@
+{
+  "req": "REQ-04-002",
+  "rewind_modes": [
+    "conversation",
+    "code",
+    "both"
+  ],
+  "ring_buffer_maxlen": 500,
+  "output_tail_max_chars": 20000
+}

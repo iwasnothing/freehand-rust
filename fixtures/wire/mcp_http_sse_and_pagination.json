@@ -1,0 +1,11 @@
+{
+  "req": "REQ-03-006",
+  "protocol_version": "2025-06-18",
+  "redirect_307_rejected": true,
+  "pagination": {
+    "max_pages": 50,
+    "repeated_cursor_rejected": true
+  },
+  "server_request_ping_reply": {},
+  "server_request_sampling_error_code": -32601
+}

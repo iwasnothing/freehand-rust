@@ -1,0 +1,24 @@
+{
+  "req": "REQ-03-004",
+  "cases": [
+    {
+      "http_status": 429,
+      "retry_after": "2",
+      "expected_retry": true
+    },
+    {
+      "http_status": 401,
+      "auth_kind": "chatgpt",
+      "expected_refresh_once": true
+    },
+    {
+      "http_status": 400,
+      "body": "image_input_error",
+      "expected_recovery": "strip_images"
+    },
+    {
+      "ssl_cert_error": true,
+      "expected_retry": false
+    }
+  ]
+}

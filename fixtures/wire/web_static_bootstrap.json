@@ -1,0 +1,6 @@
+{
+  "req": "REQ-05-001",
+  "index_path": "/",
+  "theme_attr": "data-theme=\"dark\"",
+  "expected_asset_count": 25
+}

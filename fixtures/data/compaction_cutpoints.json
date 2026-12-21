@@ -1,0 +1,21 @@
+{
+  "req": "REQ-02-007",
+  "default_enabled": false,
+  "default_reserve_tokens": 16384,
+  "default_keep_recent_tokens": 20000,
+  "cases": [
+    {
+      "name": "pending_tool_call_blocks_cut",
+      "pending_calls": [
+        "call_1"
+      ],
+      "expected_prepare_result": null
+    },
+    {
+      "name": "overflow_http_413_triggers_fallback",
+      "http_status": 413,
+      "enabled": false,
+      "expected_compaction_reason": "overflow"
+    }
+  ]
+}

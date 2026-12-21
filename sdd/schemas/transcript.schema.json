@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/microsoft/FreeHand/sdd/schemas/transcript.schema.json",
+  "title": "Freehand Session transcript.json",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      },
+      "required": ["items"]
+    },
+    {
+      "type": "array",
+      "items": { "type": "object" }
+    }
+  ]
+}

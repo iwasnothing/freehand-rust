@@ -1,0 +1,27 @@
+{
+  "req": "REQ-03-001",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {
+      "Authorization": "Bearer <FAKE_TOKEN>"
+    }
+  },
+  "response": {
+    "id": "chatcmpl_1",
+    "model": "deepseek-v4",
+    "choices": [
+      {
+        "finish_reason": "stop",
+        "message": {
+          "role": "assistant",
+          "content": "OK"
+        }
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 80,
+      "completion_tokens": 5
+    }
+  }
+}

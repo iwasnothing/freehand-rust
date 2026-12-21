@@ -1,0 +1,17 @@
+{
+  "req": "REQ-02-001",
+  "headless_required": [
+    "command"
+  ],
+  "interactive_required": [
+    "command",
+    "description"
+  ],
+  "tool_names": [
+    "bash"
+  ],
+  "prompt_placeholders": [
+    "{transcript_path}",
+    "{image_part}"
+  ]
+}

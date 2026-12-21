@@ -1,0 +1,7 @@
+{
+  "req": "REQ-03-010",
+  "bad_host_status": 403,
+  "hidden_dotfile_status": 403,
+  "oversize_31mb_status": 413,
+  "required_csp_prefix": "sandbox allow-scripts; default-src 'none';"
+}

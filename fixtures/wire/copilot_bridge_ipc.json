@@ -1,0 +1,25 @@
+{
+  "req": "REQ-03-005",
+  "stripped_env_prefixes": [
+    "COPILOT_PROVIDER",
+    "GITHUB_COPILOT_API_TOKEN",
+    "COPILOT_API_URL"
+  ],
+  "ndjson_exchange": [
+    {
+      "dir": "send",
+      "msg": {
+        "op": "status"
+      }
+    },
+    {
+      "dir": "recv",
+      "msg": {
+        "result": {
+          "authenticated": true,
+          "login": "fake-user"
+        }
+      }
+    }
+  ]
+}

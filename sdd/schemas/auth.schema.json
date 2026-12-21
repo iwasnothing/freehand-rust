@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/microsoft/FreeHand/sdd/schemas/auth.schema.json",
+  "title": "Freehand auth.json",
+  "type": "object",
+  "properties": {
+    "active": { "type": ["string", "null"] },
+    "accounts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "subject": { "type": "string" },
+          "email": { "type": ["string", "null"] },
+          "issuer": { "type": "string" },
+          "client_id": { "type": "string" },
+          "ext_agent_host_id": { "type": "string" },
+          "access_token": { "type": "string" },
+          "refresh_token": { "type": "string" },
+          "id_token": { "type": "string" },
+          "token_type": { "type": "string", "default": "Bearer" },
+          "expires_at": { "type": "number" },
+          "scopes": { "type": "array", "items": { "type": "string" } },
+          "plan_usage": { "type": "boolean" },
+          "saved_at": { "type": "string" }
+        },
+        "required": ["subject", "client_id"]
+      }
+    },
+    "api_keys": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    }
+  }
+}

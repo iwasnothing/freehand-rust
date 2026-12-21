@@ -1,0 +1,20 @@
+{
+  "req": "REQ-03-009",
+  "max_concurrent": 12,
+  "initial_size": {
+    "rows": 30,
+    "cols": 100
+  },
+  "resize_bounds": {
+    "rows": [
+      2,
+      200
+    ],
+    "cols": [
+      10,
+      500
+    ]
+  },
+  "max_write_bytes": 65536,
+  "buffer_chars": 1000000
+}

@@ -1,0 +1,12 @@
+{
+  "req": "REQ-04-001",
+  "modes": [
+    "steer",
+    "queue"
+  ],
+  "invalid_mode_error": "ControlError",
+  "pending_config_order": [
+    "model",
+    "reasoning_effort"
+  ]
+}

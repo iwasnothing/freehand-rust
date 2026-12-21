@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/microsoft/FreeHand/sdd/schemas/config.schema.json",
+  "title": "Freehand User and Session config.json",
+  "type": "object",
+  "properties": {
+    "provider": {
+      "type": "string",
+      "enum": ["openai-responses", "anthropic", "openai-chat", "copilot"],
+      "default": "openai-responses"
+    },
+    "model": { "type": ["string", "null"] },
+    "api_base": { "type": ["string", "null"] },
+    "auth": {
+      "type": "string",
+      "enum": ["auto", "chatgpt", "api_key", "google", "none"],
+      "default": "auto"
+    },
+    "api_key_env": { "type": ["string", "null"] },
+    "reasoning_effort": {
+      "type": "string",
+      "enum": ["none", "low", "medium", "high", "xhigh", "max"],
+      "default": "high"
+    },
+    "reasoning_summary": { "type": ["string", "null"] },
+    "service_tier": { "type": ["string", "null"] },
+    "stream": { "type": "boolean", "default": true },
+    "prompt_cache_key": { "type": "boolean", "default": true },
+    "progress_updates": { "type": "boolean", "default": false },
+    "next_question": { "type": "boolean", "default": false },
+    "max_output_tokens": { "type": ["integer", "null"], "minimum": 1 },
+    "context_window": { "type": ["integer", "null"], "minimum": 1 },
+    "parallel_tool_calls": { "type": "boolean", "default": true },
+    "keep_reasoning_items": { "type": "boolean", "default": true },
+    "bash_timeout_s": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 120 },
+    "tool_output_max_chars": { "type": "integer", "minimum": 1, "default": 40000 },
+    "image_max_bytes": { "type": "integer", "minimum": 1024, "maximum": 20000000, "default": 4000000 },
+    "status_line": { "type": ["boolean", "string", "object"], "default": true },
+    "max_turns": { "type": ["integer", "null"], "minimum": 1 },
+    "max_cost_usd": { "type": ["number", "null"], "minimum": 0 },
+    "request_max_retries": { "type": "integer", "minimum": 0, "maximum": 100, "default": 4 },
+    "stream_max_retries": { "type": "integer", "minimum": 0, "maximum": 100, "default": 5 },
+    "unbounded_connection_retries": { "type": "boolean", "default": true },
+    "stream_idle_timeout_ms": { "type": "integer", "minimum": 1000, "default": 300000 },
+    "cache_keepalive_s": { "type": ["number", "null"], "default": 240 },
+    "cache_keepalive_max": { "type": ["integer", "null"] },
+    "compaction": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "threshold_tokens": { "type": ["integer", "null"], "minimum": 1 },
+        "reserve_tokens": { "type": "integer", "minimum": 0, "default": 16384 },
+        "keep_recent_tokens": { "type": "integer", "minimum": 0, "default": 20000 },
+        "model_overrides": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "threshold_tokens": { "type": ["integer", "null"], "minimum": 1 },
+              "reserve_tokens": { "type": "integer", "minimum": 0 },
+              "keep_recent_tokens": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "shell_environment_policy": {
+      "type": ["object", "null"],
+      "properties": {
+        "inherit": { "type": "string", "enum": ["all", "core", "none"], "default": "all" },
+        "ignore_default_excludes": { "type": "boolean", "default": true },
+        "exclude": { "type": "array", "items": { "type": "string" } },
+        "include_only": { "type": "array", "items": { "type": "string" } },
+        "set": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "active_connection": { "type": "string" },
+    "connections": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "config": { "type": "object" },
+          "models": { "type": "array", "items": { "type": "string" }, "maxItems": 1000 }
+        },
+        "required": ["name", "config"]
+      }
+    },
+    "projects": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "enum": ["trusted", "untrusted"] }
+    },
+    "hooks": { "type": "object" },
+    "mcp_servers": { "type": "object" },
+    "gateway": { "type": ["object", "null"] }
+  }
+}

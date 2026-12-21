@@ -1,0 +1,27 @@
+{
+  "req": "REQ-04-003",
+  "cases": [
+    {
+      "host": "evil.example.invalid:8080",
+      "expected_status": 403
+    },
+    {
+      "method": "POST",
+      "path": "/api/settings",
+      "content_type": "text/plain",
+      "expected_status": 415
+    },
+    {
+      "method": "GET",
+      "path": "/api/state",
+      "auth": "none",
+      "expected_status": 401
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/sid1/events",
+      "ticket_scope": "/api/sessions/sid1/events",
+      "expected_status": 200
+    }
+  ]
+}

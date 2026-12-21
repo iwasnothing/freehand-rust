@@ -1,0 +1,44 @@
+{
+  "req": "REQ-01-008",
+  "input_env": {
+    "PATH": "/usr/bin",
+    "HOME": "$TEST_HOME",
+    "OPENAI_API_KEY": "<FAKE_KEY>",
+    "MY_SECRET": "<FAKE_SECRET>",
+    "CUSTOM_VAR": "1"
+  },
+  "cases": [
+    {
+      "policy": {
+        "inherit": "all",
+        "ignore_default_excludes": false
+      },
+      "expected_present": [
+        "PATH",
+        "HOME",
+        "CUSTOM_VAR"
+      ],
+      "expected_absent": [
+        "OPENAI_API_KEY",
+        "MY_SECRET"
+      ]
+    },
+    {
+      "policy": {
+        "inherit": "core",
+        "set": {
+          "MODE": "test"
+        }
+      },
+      "expected_present": [
+        "PATH",
+        "HOME",
+        "MODE"
+      ],
+      "expected_absent": [
+        "CUSTOM_VAR",
+        "OPENAI_API_KEY"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "req": "REQ-02-010",
+  "progress": {
+    "silent_responses": 5,
+    "silent_seconds": 60,
+    "max_reminders": 3
+  },
+  "suggestion_clean_cases": [
+    {
+      "raw": "  \"Run the tests\"  ",
+      "expected": "Run the tests"
+    },
+    {
+      "raw": "```bash\npytest\n```",
+      "expected": null
+    }
+  ],
+  "export_html": {
+    "max_output_lines": 400,
+    "max_inline_image_bytes": 8000000
+  }
+}

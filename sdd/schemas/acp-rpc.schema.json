@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/microsoft/FreeHand/sdd/schemas/acp-rpc.schema.json",
+  "title": "Freehand ACP v1 JSON-RPC 2.0 Message Envelope",
+  "type": "object",
+  "properties": {
+    "jsonrpc": { "const": "2.0" },
+    "id": { "type": ["string", "integer", "null"] },
+    "method": {
+      "type": "string",
+      "enum": [
+        "initialize",
+        "session/new",
+        "session/load",
+        "session/prompt",
+        "session/cancel",
+        "session/update"
+      ]
+    },
+    "params": { "type": "object" },
+    "result": { "type": "object" },
+    "error": {
+      "type": "object",
+      "properties": {
+        "code": { "type": "integer" },
+        "message": { "type": "string" },
+        "data": {}
+      },
+      "required": ["code", "message"]
+    }
+  },
+  "required": ["jsonrpc"]
+}

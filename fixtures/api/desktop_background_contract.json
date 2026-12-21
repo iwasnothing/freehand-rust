@@ -1,0 +1,20 @@
+{
+  "req": "REQ-05-002",
+  "command": [
+    "freehand",
+    "web",
+    "--background"
+  ],
+  "stdout_json_keys": [
+    "url",
+    "version",
+    "reused",
+    "stale"
+  ],
+  "ping_json_keys": [
+    "build",
+    "version",
+    "busy",
+    "pid"
+  ]
+}

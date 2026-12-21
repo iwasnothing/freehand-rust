@@ -1,0 +1,7 @@
+{
+  "req": "REQ-04-005",
+  "state_file": "$TEST_HOME/.freehand/web.json",
+  "state_mode": "0o600",
+  "idle_timeout_default_s": 600,
+  "shutdown_when_busy_status": 409
+}

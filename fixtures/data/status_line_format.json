@@ -1,0 +1,15 @@
+{
+  "req": "REQ-02-003",
+  "input": {
+    "turn": 4,
+    "used": 12500,
+    "context_window": 200000,
+    "input_tokens": 50000,
+    "cached_tokens": 30000,
+    "output_tokens": 2400,
+    "cost_usd": 0.18,
+    "cost_known": true,
+    "elapsed_min": 1.5
+  },
+  "expected": "[harness] turn 4 | context 12,500 / 200,000 tokens | total in 50,000 (cached 30,000) out 2,400 | $0.18 | 1.5 min elapsed"
+}

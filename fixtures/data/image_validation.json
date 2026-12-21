@@ -1,0 +1,23 @@
+{
+  "req": "REQ-01-009",
+  "cases": [
+    {
+      "name": "valid_png_1x1",
+      "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "expected_mime": "image/png",
+      "expected_complete": true
+    },
+    {
+      "name": "truncated_png",
+      "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+      "expected_mime": "image/png",
+      "expected_complete": false
+    },
+    {
+      "name": "unknown_magic",
+      "base64": "aGVsbG8gd29ybGQ=",
+      "expected_mime": null,
+      "expected_complete": false
+    }
+  ]
+}

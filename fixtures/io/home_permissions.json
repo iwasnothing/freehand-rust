@@ -1,0 +1,15 @@
+{
+  "req": "REQ-01-001",
+  "cases": [
+    {
+      "env_freehand_home": "$TEST_HOME/custom-fh",
+      "initial_mode": "0o755",
+      "expected_mode": "0o700"
+    },
+    {
+      "env_freehand_home": "",
+      "expected_path": "$TEST_HOME/.freehand",
+      "expected_mode": "0o700"
+    }
+  ]
+}

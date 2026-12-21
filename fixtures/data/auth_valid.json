@@ -1,0 +1,33 @@
+{
+  "req": "REQ-01-002",
+  "auth": {
+    "active": "sub-user-001",
+    "accounts": {
+      "sub-user-001": {
+        "subject": "sub-user-001",
+        "email": "user@example.invalid",
+        "issuer": "https://auth.example.invalid",
+        "client_id": "dynamic_agent_client",
+        "ext_agent_host_id": "urn:uuid:00000000-0000-4000-8000-000000000001",
+        "access_token": "<FAKE_ACCESS_TOKEN>",
+        "refresh_token": "<FAKE_REFRESH_TOKEN>",
+        "token_type": "Bearer",
+        "expires_at": 1893456000.0,
+        "scopes": [
+          "openid",
+          "profile",
+          "email",
+          "offline_access",
+          "resource.invoke",
+          "chatgpt.tokens.use.direct"
+        ],
+        "plan_usage": true,
+        "saved_at": "2026-12-20T00:00:00Z"
+      }
+    },
+    "api_keys": {
+      "OPENAI_API_KEY": "<FAKE_OPENAI_KEY>",
+      "ANTHROPIC_API_KEY": "<FAKE_ANTHROPIC_KEY>"
+    }
+  }
+}

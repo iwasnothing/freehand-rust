@@ -1,0 +1,21 @@
+{
+  "req": "REQ-02-002",
+  "cases": [
+    {
+      "scenario": "session_locked_elsewhere",
+      "expected_exit_code": 2,
+      "expected_error": "SessionBusy"
+    },
+    {
+      "scenario": "max_cost_exceeded",
+      "max_cost_usd": 0.01,
+      "spent_usd": 0.02,
+      "expected_status": "stopped_max_cost"
+    },
+    {
+      "scenario": "three_empty_replies",
+      "empty_replies": 3,
+      "expected_status": "error"
+    }
+  ]
+}

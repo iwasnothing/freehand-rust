@@ -1,0 +1,21 @@
+{
+  "req": "REQ-01-007",
+  "cases": [
+    {
+      "root": "$TEST_HOME/work",
+      "target": "$TEST_HOME/work/sub/file.txt",
+      "expected": "ok"
+    },
+    {
+      "root": "$TEST_HOME/work",
+      "target": "$TEST_HOME/work/../outside.txt",
+      "expected": "OutsideRoot"
+    },
+    {
+      "root": "$TEST_HOME/work",
+      "target": "$TEST_HOME/work/symlink_dir/file.txt",
+      "symlink_intermediate": true,
+      "expected": "OutsideRoot"
+    }
+  ]
+}

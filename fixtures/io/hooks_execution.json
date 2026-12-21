@@ -1,0 +1,22 @@
+{
+  "req": "REQ-02-008",
+  "cases": [
+    {
+      "event": "pre_bash",
+      "exit_code": 1,
+      "stderr": "forbidden rm",
+      "expected_blocked": "bash: blocked by hook: forbidden rm"
+    },
+    {
+      "event": "pre_bash",
+      "spawns_background_sleep": true,
+      "exit_code": 0,
+      "expected_returns_immediately": true
+    },
+    {
+      "event": "post_bash",
+      "exit_code": 2,
+      "expected_fails_turn": false
+    }
+  ]
+}

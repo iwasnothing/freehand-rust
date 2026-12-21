@@ -1,0 +1,40 @@
+{
+  "req": "REQ-01-011",
+  "requests": [
+    {
+      "n": 1,
+      "turn": 1,
+      "frame": {
+        "model": "gpt-6-astra",
+        "input": "<items>"
+      },
+      "key": "input",
+      "items": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ]
+    },
+    {
+      "n": 2,
+      "turn": 2,
+      "frame": {
+        "model": "gpt-6-astra",
+        "input": "<items>"
+      },
+      "key": "input",
+      "items": [
+        {
+          "role": "user",
+          "content": "hi"
+        },
+        {
+          "role": "assistant",
+          "content": "hello"
+        }
+      ]
+    }
+  ],
+  "expected_dedup_keep_on_req_2": 1
+}

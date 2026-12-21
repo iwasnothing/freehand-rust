@@ -1,0 +1,32 @@
+{
+  "req": "REQ-01-010",
+  "cases": [
+    {
+      "requested": "medium",
+      "supported": [
+        "low",
+        "high"
+      ],
+      "expected": "high"
+    },
+    {
+      "requested": "none",
+      "supported": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "expected": "low"
+    },
+    {
+      "requested": "xhigh",
+      "supported": [
+        "none",
+        "low",
+        "medium",
+        "high"
+      ],
+      "expected": "high"
+    }
+  ]
+}

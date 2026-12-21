@@ -1,0 +1,19 @@
+{
+  "req": "REQ-03-007",
+  "read_git_flags": [
+    "--no-optional-locks",
+    "core.hooksPath=/dev/null",
+    "log.showSignature=false"
+  ],
+  "env_overrides": {
+    "GIT_LITERAL_PATHSPECS": "1",
+    "GIT_TERMINAL_PROMPT": "0"
+  },
+  "caps": {
+    "files": 2000,
+    "diff_bytes": 409600,
+    "csv_bytes": 2097152,
+    "csv_rows": 1000,
+    "csv_cols": 100
+  }
+}

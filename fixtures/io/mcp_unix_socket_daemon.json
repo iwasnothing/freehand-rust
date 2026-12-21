@@ -1,0 +1,12 @@
+{
+  "req": "REQ-03-006",
+  "socket_mode": "0o600",
+  "max_socket_path_bytes": 96,
+  "idle_timeout_s": 300.0,
+  "ops": [
+    "ping",
+    "tools",
+    "call",
+    "stop"
+  ]
+}

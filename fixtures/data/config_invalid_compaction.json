@@ -1,0 +1,17 @@
+{
+  "req": "REQ-01-003",
+  "cases": [
+    {
+      "raw": "[]",
+      "expected_error": "SettingsError"
+    },
+    {
+      "raw": "{\"compaction\": {\"enabled\": \"yes\"}}",
+      "expected_error": "SettingsError"
+    },
+    {
+      "raw": "{\"compaction\": {\"model_overrides\": {\"no-slash\": {\"reserve_tokens\": 1000}}}}",
+      "expected_error": "SettingsError"
+    }
+  ]
+}

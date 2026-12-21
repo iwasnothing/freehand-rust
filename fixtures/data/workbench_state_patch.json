@@ -1,0 +1,31 @@
+{
+  "req": "REQ-01-013",
+  "patches": [
+    {
+      "client": "c1",
+      "seq": 1,
+      "values": {
+        "theme": "dark",
+        "freehand.panel": {
+          "open": true
+        }
+      }
+    },
+    {
+      "client": "c1",
+      "seq": 1,
+      "values": {
+        "theme": "light"
+      },
+      "expected_ignored": true
+    },
+    {
+      "client": "c1",
+      "seq": 2,
+      "values": {
+        "disallowed_key": "x"
+      },
+      "expected_error": "DisallowedKey"
+    }
+  ]
+}

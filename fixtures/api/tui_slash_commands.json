@@ -1,0 +1,29 @@
+{
+  "req": "REQ-05-003",
+  "commands": [
+    "/diff",
+    "/undo",
+    "/copy",
+    "/fork",
+    "/context",
+    "/thinking",
+    "/export",
+    "/new",
+    "/resume",
+    "/rename",
+    "/status",
+    "/quit",
+    "/model",
+    "/effort",
+    "/usage",
+    "/login",
+    "/logout",
+    "/mcp",
+    "/skills",
+    "/theme",
+    "/vim",
+    "/mouse",
+    "/help"
+  ],
+  "scrollback_lines": 5000
+}

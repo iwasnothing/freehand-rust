@@ -1,0 +1,25 @@
+{
+  "req": "REQ-01-005",
+  "active_connection": "work-gw",
+  "connections": {
+    "current": {
+      "name": "OpenAI",
+      "config": {
+        "provider": "openai-responses",
+        "api_base": "https://api.openai.com/v1"
+      }
+    },
+    "work-gw": {
+      "name": "Work Gateway",
+      "config": {
+        "provider": "openai-responses",
+        "api_base": "https://gw.example.invalid/v1",
+        "api_key_env": "FREEHAND_CONNECTION_WORK_GW_API_KEY"
+      },
+      "models": [
+        "gpt-6-astra",
+        "claude-opus-5-5"
+      ]
+    }
+  }
+}

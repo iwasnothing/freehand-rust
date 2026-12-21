@@ -1,0 +1,23 @@
+{
+  "req": "REQ-02-009",
+  "cases": [
+    {
+      "name": "clean_3way_merge",
+      "expected_plan_action": "kept"
+    },
+    {
+      "name": "conflict_requires_force",
+      "force": false,
+      "expected_error": "SnapshotConflict"
+    },
+    {
+      "name": "overlapping_other_session",
+      "expected_error": "SnapshotError"
+    },
+    {
+      "name": "glob_filename_literal",
+      "filename": "foo[1]*.txt",
+      "expected_literal_pathspec": ":(literal)foo[1]*.txt"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "req": "REQ-02-005",
+  "initial_items": [
+    {
+      "role": "user",
+      "content": "hello"
+    }
+  ],
+  "edited_items": [
+    {
+      "role": "user",
+      "content": "corrupted-tool-call"
+    }
+  ],
+  "api_response_status": 400,
+  "expected_restored_from": ".state/transcript.last_good.json",
+  "expected_harness_note_appended": true
+}

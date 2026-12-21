@@ -1,0 +1,33 @@
+{
+  "req": "REQ-04-007",
+  "initialize_request": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+      "protocolVersion": 1,
+      "clientCapabilities": {}
+    }
+  },
+  "initialize_result": {
+    "protocolVersion": 1,
+    "agentInfo": {
+      "name": "freehand",
+      "version": "0.1.6"
+    },
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "image": true,
+        "embeddedContext": true
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": false
+      }
+    },
+    "authMethods": []
+  },
+  "max_frame_bytes": 16777216,
+  "max_open_sessions": 64
+}

@@ -1,0 +1,14 @@
+{
+  "req": "REQ-01-014",
+  "corrupt_meta": "not-json",
+  "output_files": [
+    "t001_c1.txt",
+    "t003_c2.txt"
+  ],
+  "journal_lines": [
+    "{\"kind\":\"user\",\"turn\":2}",
+    "{\"truncated"
+  ],
+  "expected_recovered_turn": 3,
+  "expected_cost_known_when_items_nonempty": false
+}

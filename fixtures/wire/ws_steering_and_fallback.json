@@ -1,0 +1,27 @@
+{
+  "req": "REQ-03-003",
+  "ws_frames": [
+    {
+      "dir": "send",
+      "payload": {
+        "type": "response.create",
+        "model": "gpt-6-astra"
+      }
+    },
+    {
+      "dir": "send",
+      "payload": {
+        "type": "response.steer",
+        "previous_response_id": "resp_1",
+        "input": "focus on tests"
+      }
+    },
+    {
+      "dir": "recv",
+      "payload": {
+        "type": "response.steer.accepted"
+      }
+    }
+  ],
+  "handshake_404_fallback_to_http_sse": true
+}

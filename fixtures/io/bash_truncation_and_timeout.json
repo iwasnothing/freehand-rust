@@ -1,0 +1,20 @@
+{
+  "req": "REQ-02-004",
+  "cases": [
+    {
+      "command": "sleep 5",
+      "timeout_s": 1,
+      "expected_suffix": "[killed after 1s timeout]"
+    },
+    {
+      "command": "echo ok",
+      "timeout_s": 0,
+      "expected_error": "invalid timeout"
+    },
+    {
+      "raw_chars": 60000,
+      "tool_output_max_chars": 40000,
+      "expected_contains": "chars truncated; full output:"
+    }
+  ]
+}

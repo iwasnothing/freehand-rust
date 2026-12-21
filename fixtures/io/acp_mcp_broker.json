@@ -1,0 +1,7 @@
+{
+  "req": "REQ-04-008",
+  "max_client_servers": 64,
+  "literal_no_env_expansion": true,
+  "shadowing_global_server_rejected": true,
+  "tombstone_field": "acp_mcp_names"
+}

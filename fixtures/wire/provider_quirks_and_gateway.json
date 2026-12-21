@@ -1,0 +1,26 @@
+{
+  "req": "REQ-03-002",
+  "gateway_routes": [
+    {
+      "model": "claude-opus-5-5",
+      "expected_provider": "anthropic"
+    },
+    {
+      "model": "gemini-4-carbon",
+      "expected_provider": "openai-chat"
+    },
+    {
+      "model": "gpt-6-astra",
+      "expected_provider": "openai-responses"
+    }
+  ],
+  "account_pinning": {
+    "accounts": {
+      "gw-": "team-a"
+    },
+    "model": "gw-gpt-6-astra",
+    "expected_wire_model": "gw/gpt-6-astra@team-a"
+  },
+  "redirect_status": 302,
+  "expected_redirect_error": true
+}

@@ -1,0 +1,17 @@
+{
+  "req": "REQ-01-003",
+  "config": {
+    "provider": "openai-responses",
+    "model": "gpt-6.1-sol",
+    "reasoning_effort": "high",
+    "compaction": {
+      "enabled": false,
+      "threshold_tokens": null,
+      "reserve_tokens": 16384,
+      "keep_recent_tokens": 20000
+    },
+    "projects": {
+      "$TEST_HOME/repo": "trusted"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "req": "REQ-01-006",
+  "cases": [
+    {
+      "project": "$TEST_HOME/trusted-repo",
+      "trust": "trusted",
+      "loads_agents_md": true,
+      "loads_project_skills": true,
+      "loads_project_commands": true,
+      "loads_repo_hooks": false
+    },
+    {
+      "project": "$TEST_HOME/untrusted-repo",
+      "trust": "untrusted",
+      "loads_agents_md": false,
+      "loads_project_skills": false,
+      "loads_project_commands": false,
+      "loads_repo_hooks": false
+    }
+  ]
+}

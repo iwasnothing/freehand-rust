@@ -1,0 +1,6 @@
+{
+  "req": "REQ-02-006",
+  "open_call_id": "call_001",
+  "expected_interrupted_tool_output": "[interrupted by the user before this finished]",
+  "expected_harness_note": "[harness] the user interrupted your previous turn."
+}

@@ -1,0 +1,16 @@
+{
+  "req": "REQ-04-006",
+  "json_schema_version": 1,
+  "exit_codes": {
+    "success": 0,
+    "agent_error": 1,
+    "cli_or_config_error": 2,
+    "sigint": 130
+  },
+  "ndjson_sequence": [
+    "session",
+    "model_call",
+    "text",
+    "result"
+  ]
+}

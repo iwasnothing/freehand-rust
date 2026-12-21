@@ -1,0 +1,11 @@
+{
+  "req": "REQ-04-004",
+  "sse_initial_event_type": "hello",
+  "sse_heartbeat": ": ping\n\n",
+  "heartbeat_interval_s": 15.0,
+  "required_security_headers": [
+    "Cache-Control",
+    "X-Content-Type-Options",
+    "Referrer-Policy"
+  ]
+}

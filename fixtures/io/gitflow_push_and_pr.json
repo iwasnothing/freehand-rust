@@ -1,0 +1,6 @@
+{
+  "req": "REQ-03-008",
+  "push_expect_mismatch_status": 409,
+  "pr_on_default_branch_rejected": true,
+  "compare_url_template": "https://github.com/org/repo/compare/main...feat%2Fdemo?expand=1"
+}

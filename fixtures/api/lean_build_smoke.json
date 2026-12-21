@@ -1,0 +1,15 @@
+{
+  "req": "REQ-05-004",
+  "cargo_command": "cargo test --manifest-path rust/Cargo.toml -p freehand-app --no-default-features",
+  "supported_subcommands_without_tui": [
+    "-p",
+    "web",
+    "mcp",
+    "acp",
+    "login",
+    "models",
+    "sessions",
+    "doctor",
+    "gc"
+  ]
+}
