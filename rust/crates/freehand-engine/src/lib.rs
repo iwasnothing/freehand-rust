@@ -405,6 +405,7 @@ pub mod snapshots {
     use super::*;
 
     pub struct Snapshots {
+        session_dir: PathBuf,
         git_dir: PathBuf,
         workdir: PathBuf,
     }
@@ -413,6 +414,7 @@ pub mod snapshots {
         pub fn open(session_dir: &Path, workdir: &Path) -> Result<Self> {
             let git_dir = session_dir.join("snapshots.git");
             Ok(Self {
+                session_dir: session_dir.to_path_buf(),
                 git_dir,
                 workdir: workdir.to_path_buf(),
             })
@@ -420,6 +422,19 @@ pub mod snapshots {
 
         pub fn literal_pathspec(path: &str) -> String {
             format!(":(literal){path}")
+        }
+
+        fn entries(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.session_dir.join("snapshots.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+                .unwrap_or_default()
+        }
+
+        pub fn has_checkpoint(&self, commit: &str) -> bool {
+            self.entries()
+                .iter()
+                .any(|e| e.get("commit").and_then(Value::as_str) == Some(commit))
         }
 
         pub fn checkpoint(&self, label: &str) -> Result<String> {
@@ -468,10 +483,24 @@ pub mod snapshots {
                 .arg(&self.git_dir)
                 .args(["rev-parse", "HEAD"])
                 .output()?;
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            let commit = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let mut list = self.entries();
+            list.push(serde_json::json!({"commit": &commit, "label": label}));
+            let idx = self.session_dir.join("snapshots.json");
+            let tmp = self
+                .session_dir
+                .join(format!(".snapshots.json.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, serde_json::to_string_pretty(&list).unwrap())?;
+            std::fs::rename(&tmp, &idx)?;
+            Ok(commit)
         }
 
         pub fn restore_to(&self, commit: &str, _force: bool) -> Result<()> {
+            if !self.has_checkpoint(commit) {
+                return Err(EngineError::SnapshotError(
+                    "That file checkpoint is no longer in this session; only the conversation can go back.".into(),
+                ));
+            }
             let status = Command::new("git")
                 .arg("--git-dir")
                 .arg(&self.git_dir)

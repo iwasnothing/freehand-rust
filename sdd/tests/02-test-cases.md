@@ -97,3 +97,12 @@
 - **Preconditions & Fixtures**: `proptest` generators in `rust/crates/freehand-engine/tests/proptests.rs`
 - **Input / Action**: Fuzz UTF-8 strings (including multibyte CJK/emoji) through `truncate_middle` and arbitrary valid/invalid message sequences through `compaction::prepare`.
 - **Expected Outcome**: Zero UTF-8 boundary panics; output preserves head/tail invariants; `compaction::prepare` never returns a cut index that splits an open tool call.
+
+## `TC-02-012` — Refuse Stale File Checkpoints on Rewind (Upstream Sync `d9feaa6` #300)
+- **ID**: `TC-02-012`
+- **Covers**: `REQ-02-009`
+- **Category**: `error`
+- **Upstream Reference**: `tests/test_snapshots.py`, `tests/test_rewind_preview.py` (`d9feaa6`)
+- **Preconditions & Fixtures**: `fixtures/io/snapshots_rewind_merge.json`, isolated temp session & workdir
+- **Input / Action**: Call `Snapshots::has_checkpoint("deadbeef")` and `Snapshots::restore_to("deadbeef", false)` for a commit not in `snapshots.json`.
+- **Expected Outcome**: `has_checkpoint` returns `false`; `restore_to` returns `Err(EngineError::SnapshotError(_))` without modifying worktree files.

@@ -160,3 +160,17 @@ fn tc_02_010_progress_reminders_suggestions_and_export() {
     let html = export::export_html(tmp.path()).unwrap();
     assert!(html.contains("<!doctype html>") || html.contains("<!DOCTYPE html>"));
 }
+
+/// TC-02-012 (Covers REQ-02-009, upstream sync d9feaa6 #300)
+#[test]
+fn tc_02_012_stale_checkpoint_refused_on_rewind() {
+    let tmp = tempdir().unwrap();
+    let sdir = tmp.path().join("session");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&sdir).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let snaps = snapshots::Snapshots::open(&sdir, &work).unwrap();
+    assert!(!snaps.has_checkpoint("deadbeef"));
+    let err = snaps.restore_to("deadbeef", false);
+    assert!(matches!(err, Err(EngineError::SnapshotError(_))));
+}

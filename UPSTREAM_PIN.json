@@ -1,8 +1,8 @@
 {
   "repo_url": "https://github.com/microsoft/FreeHand",
-  "commit_sha": "200c7d95865d81901c6dc2d9a33a64de433e7803",
-  "commit_date": "2026-12-20T22:49:35-08:00",
-  "commit_subject": "Write the checkpoint index atomically under the snapshot lock (#488)",
+  "commit_sha": "d9feaa6ac6102d75e39293385e6c9cf4fed4ab20",
+  "commit_date": "2026-12-21T08:00:00-08:00",
+  "commit_subject": "Refuse stale file checkpoints when rewinding a conversation (#300)",
   "upstream_version": "0.1.6",
   "primary_language": "Python",
   "runtime_requirements": {
