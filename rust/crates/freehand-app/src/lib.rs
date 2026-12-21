@@ -803,23 +803,36 @@ pub mod runtime {
                 );
             }
 
-            let body = serde_json::json!({
-                "model": model,
-                "instructions": &instructions,
-                "input": &items,
-                "tools": &tools,
-                "stream": true,
-                "store": false,
-            });
-
             let resp = match provider {
                 "anthropic" => {
+                    let body = serde_json::json!({
+                        "model": model,
+                        "instructions": &instructions,
+                        "input": &items,
+                        "tools": &tools,
+                        "stream": true,
+                        "store": false,
+                    });
                     freehand_adapters::providers::send_anthropic(api_base, &token, &body).await
                 }
                 "openai-chat" => {
+                    let body = freehand_adapters::providers::build_chat_request(
+                        model,
+                        &instructions,
+                        &items,
+                        &tools,
+                    );
                     freehand_adapters::providers::send_chat(api_base, &token, &body).await
                 }
                 _ => {
+                    let body = serde_json::json!({
+                        "model": model,
+                        "instructions": &instructions,
+                        "input": &items,
+                        "tools": &tools,
+                        "stream": true,
+                        "store": false,
+                    });
                     freehand_adapters::providers::send_responses_sse(api_base, &token, &body).await
                 }
             }
@@ -886,6 +899,18 @@ pub mod runtime {
             }
 
             for (idx, (call_id, cmd, timeout_s)) in tool_calls.iter().enumerate() {
+                if inv.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "tool_call",
+                            "turn": meta.turn,
+                            "call_id": call_id,
+                            "name": "bash",
+                            "command": cmd,
+                        })
+                    );
+                }
                 let out_file = session_dir.join("log/outputs").join(format!(
                     "t{:03}_c{}.txt",
                     meta.turn,
@@ -893,12 +918,27 @@ pub mod runtime {
                 ));
                 let output = freehand_engine::run_bash(cwd, cmd, *timeout_s, &out_file)
                     .map_err(|e| AppError::Control(e.to_string()))?;
+                if inv.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "tool_output",
+                            "turn": meta.turn,
+                            "call_id": call_id,
+                            "output": &output,
+                        })
+                    );
+                }
                 items.push(serde_json::json!({
                     "type": "function_call_output",
                     "call_id": call_id,
                     "output": output,
                 }));
             }
+            let _ = std::fs::write(
+                &transcript_path,
+                serde_json::json!({"items": &items}).to_string(),
+            );
         }
 
         meta.status = "done".into();

@@ -55,6 +55,31 @@ fn parse_host_port(url: &str) -> Result<(String, String)> {
     Ok((authority.to_string(), path.to_string()))
 }
 
+fn decode_chunked_bytes(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(&raw[..pos]);
+        let hex_str = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(hex_str, 16) else {
+            return raw.to_vec();
+        };
+        raw = &raw[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if raw.len() < size {
+            out.extend_from_slice(raw);
+            break;
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[size..];
+        if let Some(after) = raw.strip_prefix(b"\r\n") {
+            raw = after;
+        }
+    }
+    out
+}
+
 async fn http_request_no_redirect(
     method: &str,
     url: &str,
@@ -85,8 +110,12 @@ async fn http_request_no_redirect(
         .read_to_end(&mut raw)
         .await
         .map_err(|e| AdapterError::Io(e.to_string()))?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+
+    let (head_bytes, body_bytes) = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(idx) => (&raw[..idx], &raw[idx + 4..]),
+        None => (raw.as_slice(), &[][..]),
+    };
+    let head = String::from_utf8_lossy(head_bytes);
     let status: u16 = head
         .lines()
         .next()
@@ -96,11 +125,163 @@ async fn http_request_no_redirect(
     if (300..=399).contains(&status) {
         return Err(AdapterError::RedirectNotAllowed(status));
     }
-    Ok((status, resp_body.to_string()))
+    let is_chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let decoded = if is_chunked {
+        decode_chunked_bytes(body_bytes)
+    } else {
+        body_bytes.to_vec()
+    };
+    Ok((status, String::from_utf8_lossy(&decoded).to_string()))
 }
 
 pub mod providers {
     use super::*;
+
+    fn extract_message_text(content: &Value) -> String {
+        if let Some(s) = content.as_str() {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        if let Some(arr) = content.as_array() {
+            for part in arr {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+        }
+        out
+    }
+
+    /// Convert Freehand's internal Responses-style transcript items and tool specs
+    /// into an OpenAI Chat Completions JSON request payload.
+    pub fn build_chat_request(
+        model: &str,
+        instructions: &str,
+        items: &[Value],
+        tools: &[Value],
+    ) -> Value {
+        let mut messages: Vec<Value> = Vec::new();
+        if !instructions.is_empty() {
+            messages.push(serde_json::json!({
+                "role": "system",
+                "content": instructions,
+            }));
+        }
+
+        for item in items {
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "function_call" {
+                let call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("call_0");
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("bash");
+                let arguments = match item.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_string(),
+                };
+                let tc = serde_json::json!({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments,
+                    }
+                });
+                let appended = messages.last_mut().is_some_and(|last| {
+                    if last.get("role").and_then(Value::as_str) == Some("assistant") {
+                        if let Some(obj) = last.as_object_mut() {
+                            let arr = obj
+                                .entry("tool_calls")
+                                .or_insert_with(|| Value::Array(Vec::new()));
+                            if let Some(vec) = arr.as_array_mut() {
+                                vec.push(tc.clone());
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if !appended {
+                    messages.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": Value::Null,
+                        "tool_calls": [tc],
+                    }));
+                }
+            } else if kind == "function_call_output" {
+                let call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("call_0");
+                let output = match item.get("output") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": output,
+                }));
+            } else if kind == "message"
+                || item.get("role").and_then(Value::as_str) == Some("assistant")
+            {
+                let text = item
+                    .get("content")
+                    .map(extract_message_text)
+                    .unwrap_or_default();
+                messages.push(serde_json::json!({
+                    "role": "assistant",
+                    "content": text,
+                }));
+            } else if let Some(role) = item.get("role").and_then(Value::as_str) {
+                let chat_role = if role == "developer" { "user" } else { role };
+                let content = item
+                    .get("content")
+                    .cloned()
+                    .unwrap_or(Value::String(String::new()));
+                messages.push(serde_json::json!({
+                    "role": chat_role,
+                    "content": content,
+                }));
+            }
+        }
+
+        let chat_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                if t.get("function").is_some() {
+                    t.clone()
+                } else {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.get("name").cloned().unwrap_or(Value::Null),
+                            "description": t.get("description").cloned().unwrap_or(Value::Null),
+                            "parameters": t.get("parameters").cloned().unwrap_or(serde_json::json!({})),
+                        }
+                    })
+                }
+            })
+            .collect();
+
+        let mut req = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "stream": false,
+        });
+        if !chat_tools.is_empty() {
+            req["tools"] = Value::Array(chat_tools);
+        }
+        req
+    }
 
     pub async fn send_responses_sse(
         base_url: &str,
@@ -109,16 +290,15 @@ pub mod providers {
     ) -> Result<NormalizedResponse> {
         let url = format!("{}/responses", base_url.trim_end_matches('/'));
         let auth = format!("Bearer {token}");
-        let (_status, raw) = http_request_no_redirect(
-            "POST",
-            &url,
-            &[
-                ("Content-Type", "application/json"),
-                ("Authorization", &auth),
-            ],
-            &body.to_string(),
-        )
-        .await?;
+        let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+        if !token.is_empty() {
+            headers.push(("Authorization", &auth));
+        }
+        let (status, raw) =
+            http_request_no_redirect("POST", &url, &headers, &body.to_string()).await?;
+        if status >= 400 {
+            return Err(AdapterError::Io(format!("HTTP {status}: {raw}")));
+        }
 
         for line in raw.lines() {
             if let Some(data) = line.strip_prefix("data: ") {
@@ -156,13 +336,16 @@ pub mod providers {
         body: &Value,
     ) -> Result<NormalizedResponse> {
         let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-        let (_status, raw) = http_request_no_redirect(
+        let (status, raw) = http_request_no_redirect(
             "POST",
             &url,
             &[("Content-Type", "application/json"), ("x-api-key", api_key)],
             &body.to_string(),
         )
         .await?;
+        if status >= 400 {
+            return Err(AdapterError::Io(format!("HTTP {status}: {raw}")));
+        }
         let v: Value = serde_json::from_str(&raw).map_err(|e| AdapterError::Io(e.to_string()))?;
         let u = &v["usage"];
         let base_in = u["input_tokens"].as_u64().unwrap_or(0);
@@ -189,28 +372,69 @@ pub mod providers {
     ) -> Result<NormalizedResponse> {
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let auth = format!("Bearer {token}");
-        let (_status, raw) = http_request_no_redirect(
-            "POST",
-            &url,
-            &[
-                ("Content-Type", "application/json"),
-                ("Authorization", &auth),
-            ],
-            &body.to_string(),
-        )
-        .await?;
+        let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+        if !token.is_empty() {
+            headers.push(("Authorization", &auth));
+        }
+        let (status, raw) =
+            http_request_no_redirect("POST", &url, &headers, &body.to_string()).await?;
+        if status >= 400 {
+            return Err(AdapterError::Io(format!("HTTP {status}: {raw}")));
+        }
         let v: Value = serde_json::from_str(&raw).map_err(|e| AdapterError::Io(e.to_string()))?;
         let u = &v["usage"];
+        let msg = &v["choices"][0]["message"];
+
+        let mut normalized_output: Vec<Value> = Vec::new();
+        if let Some(content) = msg.get("content").and_then(Value::as_str) {
+            if !content.is_empty() {
+                normalized_output.push(serde_json::json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": content}],
+                }));
+            }
+        }
+        if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
+            for (idx, tc) in tool_calls.iter().enumerate() {
+                let call_id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{idx}"));
+                let func = &tc["function"];
+                let name = func.get("name").and_then(Value::as_str).unwrap_or("");
+                let arguments = match func.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_string(),
+                };
+                normalized_output.push(serde_json::json!({
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                }));
+            }
+        }
+
+        let reasoning_tokens = u["reasoning_tokens"]
+            .as_u64()
+            .or_else(|| u["completion_tokens_details"]["reasoning_tokens"].as_u64())
+            .unwrap_or(0);
+
         Ok(NormalizedResponse {
             status: "completed".into(),
             model: v["model"].as_str().unwrap_or("").to_string(),
-            output: v["choices"][0]["message"].clone(),
+            output: Value::Array(normalized_output),
             usage: NormalizedUsage {
                 input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
-                cached_tokens: 0,
+                cached_tokens: u["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(0),
                 cache_write_tokens: 0,
                 output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
-                reasoning_tokens: 0,
+                reasoning_tokens,
             },
         })
     }
