@@ -35,7 +35,11 @@ fn tc_01_002_private_atomic_auth_and_host_id() {
     assert!(store.has_login().unwrap());
     let hid = store.host_id().unwrap();
     assert!(hid.starts_with("urn:uuid:"));
-    let auth_mode = std::fs::metadata(tmp.path().join("auth.json")).unwrap().permissions().mode() & 0o777;
+    let auth_mode = std::fs::metadata(tmp.path().join("auth.json"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(auth_mode, 0o600);
 }
 
@@ -49,7 +53,10 @@ fn tc_01_003_config_parsing_and_invalid_compaction() {
     let invalid = load_fixture("data/config_invalid_compaction.json");
     for case in invalid["cases"].as_array().unwrap() {
         let raw = case["raw"].as_str().unwrap();
-        assert!(matches!(config::parse_user_config(raw), Err(CoreError::Settings(_))));
+        assert!(matches!(
+            config::parse_user_config(raw),
+            Err(CoreError::Settings(_))
+        ));
     }
 }
 
@@ -87,7 +94,13 @@ fn tc_01_004_key_stays_with_its_service_and_precedence() {
     let mut bad_env = BTreeMap::new();
     bad_env.insert("OPENAI_API_KEY".into(), "sk-\u{00e9}".into());
     assert_eq!(
-        auth::resolve_credential("openai-responses", "https://api.openai.com/v1", None, &bad_env, &saved),
+        auth::resolve_credential(
+            "openai-responses",
+            "https://api.openai.com/v1",
+            None,
+            &bad_env,
+            &saved
+        ),
         Err(CoreError::InvalidKey)
     );
 }
@@ -96,13 +109,19 @@ fn tc_01_004_key_stays_with_its_service_and_precedence() {
 #[test]
 fn tc_01_005_connection_profiles_and_redacted_overview() {
     let fx = load_fixture("data/connections_profiles.json");
-    assert_eq!(connections::assign_key_env("work-gw"), "FREEHAND_CONNECTION_WORK_GW_API_KEY");
+    assert_eq!(
+        connections::assign_key_env("work-gw"),
+        "FREEHAND_CONNECTION_WORK_GW_API_KEY"
+    );
     assert!(connections::validate_profile_id("work-gw").is_ok());
     assert!(connections::validate_profile_id("bad id!").is_err());
 
     let cfg: UserConfig = serde_json::from_value(fx).unwrap();
     let mut saved = BTreeMap::new();
-    saved.insert("FREEHAND_CONNECTION_WORK_GW_API_KEY".into(), "<FAKE_SECRET_KEY>".into());
+    saved.insert(
+        "FREEHAND_CONNECTION_WORK_GW_API_KEY".into(),
+        "<FAKE_SECRET_KEY>".into(),
+    );
     let ov = connections::overview(&cfg, &saved).to_string();
     assert!(!ov.contains("<FAKE_SECRET_KEY>"));
 }
@@ -119,7 +138,9 @@ fn tc_01_006_folder_trust_boundaries() {
     assert!(ctx_untrusted.agents_md.is_none());
 
     let mut trusted = UserConfig::default();
-    trusted.projects.insert(tmp.path().to_string_lossy().into(), "trusted".into());
+    trusted
+        .projects
+        .insert(tmp.path().to_string_lossy().into(), "trusted".into());
     let ctx_trusted = trust::load_project_context(tmp.path(), &trusted).unwrap();
     assert_eq!(ctx_trusted.agents_md.as_deref(), Some("# rules"));
 }
@@ -184,7 +205,12 @@ fn tc_01_010_model_effort_fitting_and_icon_slugs() {
     let fx = load_fixture("data/model_efforts.json");
     for case in fx["cases"].as_array().unwrap() {
         let req = case["requested"].as_str().unwrap();
-        let sup: Vec<&str> = case["supported"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let sup: Vec<&str> = case["supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
         let exp = case["expected"].as_str().unwrap();
         assert_eq!(modelmetadata::fit_effort(req, &sup).as_deref(), Some(exp));
     }
@@ -199,8 +225,22 @@ fn tc_01_011_calltrace_deduplication_and_roundtrip() {
     let tmp = tempdir().unwrap();
     let mut trace = calltrace::CallTrace::open(tmp.path()).unwrap();
     let reqs = fx["requests"].as_array().unwrap();
-    let n1 = trace.record_request(1, &reqs[0]["frame"], "input", reqs[0]["items"].as_array().unwrap()).unwrap();
-    let n2 = trace.record_request(2, &reqs[1]["frame"], "input", reqs[1]["items"].as_array().unwrap()).unwrap();
+    let n1 = trace
+        .record_request(
+            1,
+            &reqs[0]["frame"],
+            "input",
+            reqs[0]["items"].as_array().unwrap(),
+        )
+        .unwrap();
+    let n2 = trace
+        .record_request(
+            2,
+            &reqs[1]["frame"],
+            "input",
+            reqs[1]["items"].as_array().unwrap(),
+        )
+        .unwrap();
     assert_eq!(n1, 1);
     assert_eq!(n2, 2);
     let (_rebuilt, keep) = trace.rebuild_and_verify(2).unwrap();
@@ -211,8 +251,18 @@ fn tc_01_011_calltrace_deduplication_and_roundtrip() {
 #[test]
 fn tc_01_012_token_pricing_and_unknown_cost() {
     let _fx = load_fixture("data/pricing_cases.json");
-    let rates = TokenRates { input: 1e-6, cached_input: 1e-7, cache_write: 1.25e-6, output: 5e-6 };
-    let usage = UsageCounts { input_tokens: 10_000, cached_tokens: 4_000, cache_write_tokens: 1_000, output_tokens: 500 };
+    let rates = TokenRates {
+        input: 1e-6,
+        cached_input: 1e-7,
+        cache_write: 1.25e-6,
+        output: 5e-6,
+    };
+    let usage = UsageCounts {
+        input_tokens: 10_000,
+        cached_tokens: 4_000,
+        cache_write_tokens: 1_000,
+        output_tokens: 500,
+    };
     let (cost, known) = pricing::compute_cost(Some(&rates), &usage);
     assert!(known);
     assert!((cost - 0.00915).abs() < 1e-9);
@@ -229,8 +279,12 @@ fn tc_01_013_workbench_state_patch_and_sequence_guards() {
     let tmp = tempdir().unwrap();
     let db_path = tmp.path().join("workbench.sqlite3");
     let mut db = workbench_state::WorkbenchStateDb::open(&db_path).unwrap();
-    assert!(db.patch("c1", 1, &serde_json::json!({"theme": "dark"})).unwrap());
-    assert!(!db.patch("c1", 1, &serde_json::json!({"theme": "light"})).unwrap());
+    assert!(db
+        .patch("c1", 1, &serde_json::json!({"theme": "dark"}))
+        .unwrap());
+    assert!(!db
+        .patch("c1", 1, &serde_json::json!({"theme": "light"}))
+        .unwrap());
     assert!(matches!(
         db.patch("c1", 2, &serde_json::json!({"disallowed_key": "x"})),
         Err(CoreError::DisallowedKey(_))
@@ -246,7 +300,11 @@ fn tc_01_014_session_meta_recovery_from_corrupt_state() {
     std::fs::create_dir_all(tmp.path().join("log/outputs")).unwrap();
     std::fs::write(tmp.path().join(".state/meta.json"), "not-json").unwrap();
     std::fs::write(tmp.path().join("log/outputs/t003_c2.txt"), "$ echo ok\n").unwrap();
-    std::fs::write(tmp.path().join("transcript.json"), r#"{"items":[{"role":"user","content":"hi"}]}"#).unwrap();
+    std::fs::write(
+        tmp.path().join("transcript.json"),
+        r#"{"items":[{"role":"user","content":"hi"}]}"#,
+    )
+    .unwrap();
 
     let meta = session::recover_meta(tmp.path()).unwrap();
     assert_eq!(meta.turn, 3);

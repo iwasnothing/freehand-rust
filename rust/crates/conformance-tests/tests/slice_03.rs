@@ -29,9 +29,10 @@ async fn tc_03_001_normalized_provider_responses() {
         anth_fx["response"].to_string(),
     )
     .await;
-    let resp2 = providers::send_anthropic(&srv2.addr, "<FAKE_ANTHROPIC_KEY>", &serde_json::json!({}))
-        .await
-        .unwrap();
+    let resp2 =
+        providers::send_anthropic(&srv2.addr, "<FAKE_ANTHROPIC_KEY>", &serde_json::json!({}))
+            .await
+            .unwrap();
     assert_eq!(resp2.usage.input_tokens, 170);
 
     let chat_fx = load_fixture("wire/chat_completions_turn.json");
@@ -57,7 +58,10 @@ async fn tc_03_002_gateway_routing_pinning_and_no_redirect() {
 
     let mut accounts = BTreeMap::new();
     accounts.insert("gw-".into(), "team-a".into());
-    assert_eq!(providers::pin_account("gw-gpt-6-astra", &accounts), "gw/gpt-6-astra@team-a");
+    assert_eq!(
+        providers::pin_account("gw-gpt-6-astra", &accounts),
+        "gw/gpt-6-astra@team-a"
+    );
 
     let redir = MockHttpServer::start_single_response(302, "text/plain", String::new()).await;
     let err = providers::send_chat(&redir.addr, "<FAKE_TOKEN>", &serde_json::json!({})).await;
@@ -69,7 +73,8 @@ async fn tc_03_002_gateway_routing_pinning_and_no_redirect() {
 async fn tc_03_003_ws_steering_and_http_fallback() {
     let _fx = load_fixture("wire/ws_steering_and_fallback.json");
     let srv = MockHttpServer::start_single_response(404, "text/plain", "not found".into()).await;
-    let http_srv = MockHttpServer::start_single_response(200, "application/json", "{}".into()).await;
+    let http_srv =
+        MockHttpServer::start_single_response(200, "application/json", "{}".into()).await;
     let (transport, _) = wsclient::send_ws_or_fallback(
         &srv.addr.replace("http://", "ws://"),
         &http_srv.addr,
@@ -117,7 +122,10 @@ async fn tc_03_006_mcp_redirect_block_and_socket_path_fallback() {
 
     let redir = MockHttpServer::start_single_response(307, "text/plain", String::new()).await;
     let res = mcp::http_list_tools(&redir.addr).await;
-    assert!(matches!(res, Err(AdapterError::RedirectNotAllowed(307)) | Err(AdapterError::Mcp(_))));
+    assert!(matches!(
+        res,
+        Err(AdapterError::RedirectNotAllowed(307)) | Err(AdapterError::Mcp(_))
+    ));
 }
 
 /// TC-03-007 (Covers REQ-03-007)
@@ -157,7 +165,12 @@ fn tc_03_009_terminal_pty_bounds_and_write_cap() {
 fn tc_03_010_html_preview_sandbox_checks() {
     let fx = load_fixture("wire/html_preview_sandbox.json");
     assert!(matches!(
-        html_preview::validate_preview_request("127.0.0.1:9000", "evil.invalid:9000", "index.html", 100),
+        html_preview::validate_preview_request(
+            "127.0.0.1:9000",
+            "evil.invalid:9000",
+            "index.html",
+            100
+        ),
         Err(AdapterError::Workbench(403, _))
     ));
     assert!(matches!(
@@ -165,9 +178,20 @@ fn tc_03_010_html_preview_sandbox_checks() {
         Err(AdapterError::Workbench(403, _))
     ));
     assert!(matches!(
-        html_preview::validate_preview_request("127.0.0.1:9000", "127.0.0.1:9000", "index.html", 31_000_000),
+        html_preview::validate_preview_request(
+            "127.0.0.1:9000",
+            "127.0.0.1:9000",
+            "index.html",
+            31_000_000
+        ),
         Err(AdapterError::Workbench(413, _))
     ));
-    let csp = html_preview::validate_preview_request("127.0.0.1:9000", "127.0.0.1:9000", "index.html", 100).unwrap();
+    let csp = html_preview::validate_preview_request(
+        "127.0.0.1:9000",
+        "127.0.0.1:9000",
+        "index.html",
+        100,
+    )
+    .unwrap();
     assert!(csp.starts_with(fx["required_csp_prefix"].as_str().unwrap()));
 }

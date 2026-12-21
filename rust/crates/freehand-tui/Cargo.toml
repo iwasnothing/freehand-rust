@@ -5,5 +5,3 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-freehand-core = { path = "../freehand-core" }
-thiserror.workspace = true

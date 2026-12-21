@@ -28,8 +28,14 @@ pub struct MockHttpServer {
 }
 
 impl MockHttpServer {
-    pub async fn start_single_response(status: u16, content_type: &'static str, body: String) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    pub async fn start_single_response(
+        status: u16,
+        content_type: &'static str,
+        body: String,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
         let port = listener.local_addr().unwrap().port();
         let addr = format!("http://127.0.0.1:{port}");
         let handle = tokio::spawn(async move {

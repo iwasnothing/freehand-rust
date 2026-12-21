@@ -14,7 +14,10 @@ fn tc_02_001_single_bash_tool_and_prompt_substitution() {
     let headless = tool_specs("dev", false);
     assert_eq!(headless.len(), 1);
     assert_eq!(headless[0]["name"], "bash");
-    assert_eq!(headless[0]["parameters"]["required"], serde_json::json!(["command"]));
+    assert_eq!(
+        headless[0]["parameters"]["required"],
+        serde_json::json!(["command"])
+    );
 
     let interactive = tool_specs("dev", true);
     assert_eq!(
@@ -63,7 +66,10 @@ fn tc_02_004_bash_timeout_validation_and_middle_truncation() {
     let _fx = load_fixture("io/bash_truncation_and_timeout.json");
     let tmp = tempdir().unwrap();
     let out = tmp.path().join("t001_c1.txt");
-    assert!(matches!(run_bash(tmp.path(), "echo ok", 0, &out), Err(EngineError::InvalidTimeout(_))));
+    assert!(matches!(
+        run_bash(tmp.path(), "echo ok", 0, &out),
+        Err(EngineError::InvalidTimeout(_))
+    ));
 
     let timed = run_bash(tmp.path(), "sleep 5", 1, &out).unwrap();
     assert!(timed.contains("[killed after 1s timeout]"));
@@ -92,7 +98,10 @@ fn tc_02_006_steering_image_ordering_and_interrupt_tidying() {
 
     let (closed, note) = steering::Inbox::interrupt_open_calls(&["call_001"]);
     assert_eq!(closed.len(), 1);
-    assert_eq!(closed[0].1, fx["expected_interrupted_tool_output"].as_str().unwrap());
+    assert_eq!(
+        closed[0].1,
+        fx["expected_interrupted_tool_output"].as_str().unwrap()
+    );
     assert_eq!(note, fx["expected_harness_note"].as_str().unwrap());
 }
 
@@ -111,8 +120,12 @@ fn tc_02_007_compaction_cutpoints_and_overflow_detection() {
 fn tc_02_008_hooks_blocking_and_observational() {
     let _fx = load_fixture("io/hooks_execution.json");
     let tmp = tempdir().unwrap();
-    let blocked = hooks::run_pre_bash("rm -rf /", "echo 'forbidden rm' >&2; exit 1", tmp.path()).unwrap();
-    assert_eq!(blocked.as_deref(), Some("bash: blocked by hook: forbidden rm"));
+    let blocked =
+        hooks::run_pre_bash("rm -rf /", "echo 'forbidden rm' >&2; exit 1", tmp.path()).unwrap();
+    assert_eq!(
+        blocked.as_deref(),
+        Some("bash: blocked by hook: forbidden rm")
+    );
     assert!(hooks::run_post_bash("echo hi", "exit 2", tmp.path()).is_ok());
 }
 
@@ -137,7 +150,10 @@ fn tc_02_010_progress_reminders_suggestions_and_export() {
     }
     assert!(rem.note().is_some());
 
-    assert_eq!(suggestions::clean("  \"Run the tests\"  ").as_deref(), Some("Run the tests"));
+    assert_eq!(
+        suggestions::clean("  \"Run the tests\"  ").as_deref(),
+        Some("Run the tests")
+    );
     assert_eq!(suggestions::clean("```bash\npytest\n```"), None);
 
     let tmp = tempdir().unwrap();

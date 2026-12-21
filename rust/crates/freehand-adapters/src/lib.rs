@@ -3,6 +3,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AdapterError {
@@ -39,94 +41,385 @@ pub struct NormalizedResponse {
     pub usage: NormalizedUsage,
 }
 
+fn parse_host_port(url: &str) -> Result<(String, String)> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("ws://"))
+        .or_else(|| url.strip_prefix("https://"))
+        .or_else(|| url.strip_prefix("wss://"))
+        .unwrap_or(url);
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    Ok((authority.to_string(), path.to_string()))
+}
+
+async fn http_request_no_redirect(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> Result<(u16, String)> {
+    let (authority, path) = parse_host_port(url)?;
+    let mut stream = TcpStream::connect(&authority)
+        .await
+        .map_err(|e| AdapterError::Io(e.to_string()))?;
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| AdapterError::Io(e.to_string()))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| AdapterError::Io(e.to_string()))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+    if (300..=399).contains(&status) {
+        return Err(AdapterError::RedirectNotAllowed(status));
+    }
+    Ok((status, resp_body.to_string()))
+}
+
 pub mod providers {
     use super::*;
+
     pub async fn send_responses_sse(
-        _base_url: &str,
-        _token: &str,
-        _body: &Value,
+        base_url: &str,
+        token: &str,
+        body: &Value,
     ) -> Result<NormalizedResponse> {
-        todo!("REQ-03-001")
+        let url = format!("{}/responses", base_url.trim_end_matches('/'));
+        let auth = format!("Bearer {token}");
+        let (_status, raw) = http_request_no_redirect(
+            "POST",
+            &url,
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
+            &body.to_string(),
+        )
+        .await?;
+
+        for line in raw.lines() {
+            if let Some(data) = line.strip_prefix("data: ") {
+                if let Ok(evt) = serde_json::from_str::<Value>(data) {
+                    if evt.get("type").and_then(Value::as_str) == Some("response.completed") {
+                        let resp = &evt["response"];
+                        let usage = &resp["usage"];
+                        return Ok(NormalizedResponse {
+                            status: resp["status"].as_str().unwrap_or("completed").to_string(),
+                            model: resp["model"].as_str().unwrap_or("").to_string(),
+                            output: resp["output"].clone(),
+                            usage: NormalizedUsage {
+                                input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+                                cached_tokens: usage["input_tokens_details"]["cached_tokens"]
+                                    .as_u64()
+                                    .unwrap_or(0),
+                                cache_write_tokens: 0,
+                                output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+                                reasoning_tokens: usage["output_tokens_details"]
+                                    ["reasoning_tokens"]
+                                    .as_u64()
+                                    .unwrap_or(0),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        Err(AdapterError::StreamStalled)
     }
+
     pub async fn send_anthropic(
-        _base_url: &str,
-        _api_key: &str,
-        _body: &Value,
+        base_url: &str,
+        api_key: &str,
+        body: &Value,
     ) -> Result<NormalizedResponse> {
-        todo!("REQ-03-001")
+        let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+        let (_status, raw) = http_request_no_redirect(
+            "POST",
+            &url,
+            &[("Content-Type", "application/json"), ("x-api-key", api_key)],
+            &body.to_string(),
+        )
+        .await?;
+        let v: Value = serde_json::from_str(&raw).map_err(|e| AdapterError::Io(e.to_string()))?;
+        let u = &v["usage"];
+        let base_in = u["input_tokens"].as_u64().unwrap_or(0);
+        let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+        let cache_create = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+        Ok(NormalizedResponse {
+            status: "completed".into(),
+            model: v["model"].as_str().unwrap_or("").to_string(),
+            output: v["content"].clone(),
+            usage: NormalizedUsage {
+                input_tokens: base_in + cache_read + cache_create,
+                cached_tokens: cache_read,
+                cache_write_tokens: cache_create,
+                output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
+                reasoning_tokens: 0,
+            },
+        })
     }
+
     pub async fn send_chat(
-        _base_url: &str,
-        _token: &str,
-        _body: &Value,
+        base_url: &str,
+        token: &str,
+        body: &Value,
     ) -> Result<NormalizedResponse> {
-        todo!("REQ-03-001")
+        let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let auth = format!("Bearer {token}");
+        let (_status, raw) = http_request_no_redirect(
+            "POST",
+            &url,
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
+            &body.to_string(),
+        )
+        .await?;
+        let v: Value = serde_json::from_str(&raw).map_err(|e| AdapterError::Io(e.to_string()))?;
+        let u = &v["usage"];
+        Ok(NormalizedResponse {
+            status: "completed".into(),
+            model: v["model"].as_str().unwrap_or("").to_string(),
+            output: v["choices"][0]["message"].clone(),
+            usage: NormalizedUsage {
+                input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
+                reasoning_tokens: 0,
+            },
+        })
     }
-    pub fn gateway_route(_model: &str) -> &'static str {
-        todo!("REQ-03-002")
+
+    pub fn gateway_route(model: &str) -> &'static str {
+        if model.starts_with("claude-") {
+            "anthropic"
+        } else if model.starts_with("gemini-") {
+            "openai-chat"
+        } else {
+            "openai-responses"
+        }
     }
-    pub fn pin_account(_model: &str, _accounts: &BTreeMap<String, String>) -> String {
-        todo!("REQ-03-002")
+
+    pub fn pin_account(model: &str, accounts: &BTreeMap<String, String>) -> String {
+        for (prefix, acct) in accounts {
+            if let Some(rest) = model.strip_prefix(prefix.as_str()) {
+                let p = prefix.trim_end_matches('-');
+                return format!("{p}/{rest}@{acct}");
+            }
+        }
+        model.to_string()
     }
-    pub fn remap_anthropic_tool_id(_raw: &str) -> String {
-        todo!("REQ-03-002")
+
+    pub fn remap_anthropic_tool_id(raw: &str) -> String {
+        let mut clean: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(64)
+            .collect();
+        if clean.is_empty() {
+            let h = freehand_core::sha256_hex(raw.as_bytes());
+            clean = format!("toolu_{}", &h[..16]);
+        }
+        clean
     }
-    pub fn remap_mistral_tool_id(_raw: &str) -> String {
-        todo!("REQ-03-002")
+
+    pub fn remap_mistral_tool_id(raw: &str) -> String {
+        let h = freehand_core::sha256_hex(raw.as_bytes());
+        h[..9].to_string()
     }
-    pub fn should_retry_status(_status: u16, _is_ssl_cert_error: bool) -> bool {
-        todo!("REQ-03-004")
+
+    pub fn should_retry_status(status: u16, is_ssl_cert_error: bool) -> bool {
+        if is_ssl_cert_error {
+            return false;
+        }
+        matches!(status, 408 | 409 | 429 | 500..=599)
     }
 }
 
 pub mod wsclient {
     use super::*;
-    pub fn mask_payload(_payload: &[u8], _mask: [u8; 4]) -> Vec<u8> {
-        todo!("REQ-03-003")
+
+    pub fn mask_payload(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+        payload
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ mask[i % 4])
+            .collect()
     }
+
     pub async fn send_ws_or_fallback(
-        _ws_url: &str,
-        _http_url: &str,
-        _body: &Value,
+        ws_url: &str,
+        http_url: &str,
+        body: &Value,
     ) -> Result<(&'static str, Value)> {
-        todo!("REQ-03-003")
+        let ws_res = http_request_no_redirect(
+            "GET",
+            ws_url,
+            &[
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("Sec-WebSocket-Version", "13"),
+            ],
+            "",
+        )
+        .await;
+        if let Ok((101, _)) = ws_res {
+            return Ok(("ws", Value::Null));
+        }
+        let (_status, raw) = http_request_no_redirect(
+            "POST",
+            http_url,
+            &[("Content-Type", "application/json")],
+            &body.to_string(),
+        )
+        .await?;
+        let parsed = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        Ok(("http", parsed))
     }
 }
 
 pub mod copilot {
     use super::*;
-    pub fn scrub_bridge_env(_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-        todo!("REQ-03-005")
+
+    pub fn scrub_bridge_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        env.iter()
+            .filter(|(k, _)| {
+                !k.starts_with("COPILOT_PROVIDER")
+                    && k.as_str() != "GITHUB_COPILOT_API_TOKEN"
+                    && k.as_str() != "COPILOT_API_URL"
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 }
 
 pub mod mcp {
     use super::*;
-    pub fn socket_path(_home: &Path, _temp_dir: &Path, _uid: u32, _name: &str, _sig: &str) -> PathBuf {
-        todo!("REQ-03-006")
+
+    pub fn socket_path(home: &Path, temp_dir: &Path, uid: u32, name: &str, sig: &str) -> PathBuf {
+        let sanitized: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(20)
+            .collect();
+        let short_sig: String = sig.chars().take(12).collect();
+        let primary = home
+            .join("mcp")
+            .join(format!("{sanitized}-{short_sig}.sock"));
+        if primary.to_string_lossy().len() <= 96 {
+            primary
+        } else {
+            temp_dir.join(format!("fh-mcp-{uid}-{short_sig}.sock"))
+        }
     }
-    pub async fn http_list_tools(_url: &str) -> Result<Vec<Value>> {
-        todo!("REQ-03-006")
+
+    pub async fn http_list_tools(url: &str) -> Result<Vec<Value>> {
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        });
+        let (_status, raw) = http_request_no_redirect(
+            "POST",
+            url,
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+            ],
+            &payload.to_string(),
+        )
+        .await?;
+        let v: Value = serde_json::from_str(&raw).map_err(|e| AdapterError::Mcp(e.to_string()))?;
+        Ok(v["result"]["tools"].as_array().cloned().unwrap_or_default())
     }
 }
 
 pub mod workbench {
     use super::*;
+
     pub fn read_git_args() -> Vec<String> {
-        todo!("REQ-03-007")
+        vec![
+            "--no-optional-locks".into(),
+            "-c".into(),
+            "core.hooksPath=/dev/null".into(),
+            "-c".into(),
+            "log.showSignature=false".into(),
+        ]
     }
-    pub fn check_csv_limits(_bytes: usize, _rows: usize, _cols: usize) -> Result<()> {
-        todo!("REQ-03-007")
+
+    pub fn check_csv_limits(bytes: usize, rows: usize, cols: usize) -> Result<()> {
+        if bytes > 2_097_152 {
+            return Err(AdapterError::Workbench(413, "csv exceeds 2MB".into()));
+        }
+        if rows > 1_000 || cols > 100 {
+            return Err(AdapterError::Workbench(
+                413,
+                "csv dimensions exceeded".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
 pub mod gitflow {
     use super::*;
-    pub fn verify_push_expect(_actual: &str, _expected: &str) -> Result<()> {
-        todo!("REQ-03-008")
+
+    pub fn verify_push_expect(actual: &str, expected: &str) -> Result<()> {
+        if actual != expected {
+            return Err(AdapterError::Workbench(
+                409,
+                format!("push target drifted: expected {expected}, got {actual}"),
+            ));
+        }
+        Ok(())
     }
-    pub fn compare_url(_web_url: &str, _base: &str, _head: &str) -> String {
-        todo!("REQ-03-008")
+
+    fn percent_encode_segment(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    pub fn compare_url(web_url: &str, base: &str, head: &str) -> String {
+        format!(
+            "{}/compare/{}...{}?expand=1",
+            web_url.trim_end_matches('/'),
+            percent_encode_segment(base),
+            percent_encode_segment(head)
+        )
     }
 }
 
@@ -134,22 +427,46 @@ pub mod terminals {
     use super::*;
     pub const MAX_TERMINALS: usize = 12;
     pub const MAX_WRITE_BYTES: usize = 65_536;
-    pub fn clamp_resize(_rows: u16, _cols: u16) -> (u16, u16) {
-        todo!("REQ-03-009")
+
+    pub fn clamp_resize(rows: u16, cols: u16) -> (u16, u16) {
+        (rows.clamp(2, 200), cols.clamp(10, 500))
     }
-    pub fn validate_write(_bytes: &[u8]) -> Result<()> {
-        todo!("REQ-03-009")
+
+    pub fn validate_write(bytes: &[u8]) -> Result<()> {
+        if bytes.len() > MAX_WRITE_BYTES {
+            return Err(AdapterError::Terminal("write exceeds 64KB cap".into()));
+        }
+        Ok(())
     }
 }
 
 pub mod html_preview {
     use super::*;
+
+    const ASSET_MAX: u64 = 30_000_000;
+
     pub fn validate_preview_request(
-        _expected_host: &str,
-        _actual_host: &str,
-        _rel_path: &str,
-        _size_bytes: u64,
+        expected_host: &str,
+        actual_host: &str,
+        rel_path: &str,
+        size_bytes: u64,
     ) -> Result<String> {
-        todo!("REQ-03-010")
+        if actual_host != expected_host {
+            return Err(AdapterError::Workbench(403, "host mismatch".into()));
+        }
+        if rel_path.contains('\\')
+            || rel_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || rel_path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg.starts_with('.') || seg == "..")
+        {
+            return Err(AdapterError::Workbench(403, "forbidden path".into()));
+        }
+        if size_bytes > ASSET_MAX {
+            return Err(AdapterError::Workbench(413, "asset too large".into()));
+        }
+        Ok(format!(
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' http://{expected_host}; style-src 'unsafe-inline' http://{expected_host}; base-uri 'none'; form-action 'none'; object-src 'none'"
+        ))
     }
 }

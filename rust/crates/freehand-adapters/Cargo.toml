@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 freehand-core = { path = "../freehand-core" }
-freehand-engine = { path = "../freehand-engine" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

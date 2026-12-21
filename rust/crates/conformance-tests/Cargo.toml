@@ -9,12 +9,14 @@ default = []
 diff-upstream = []
 
 [dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
 freehand-core = { path = "../freehand-core" }
 freehand-engine = { path = "../freehand-engine" }
 freehand-adapters = { path = "../freehand-adapters" }
 freehand-tui = { path = "../freehand-tui" }
 freehand-app = { path = "../freehand-app", features = ["tui"] }
 serde.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
 tempfile.workspace = true
