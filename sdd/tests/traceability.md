@@ -50,3 +50,13 @@
 | `REQ-05-002` | `TC-05-002` | parity | `fixtures/api/desktop_background_contract.json` | `rust/crates/conformance-tests/tests/slice_05.rs::tc_05_002_desktop_background_json_contract` | GREEN |
 | `REQ-05-003` | `TC-05-003` | parity | `fixtures/api/tui_slash_commands.json` | `rust/crates/conformance-tests/tests/slice_05.rs::tc_05_003_tui_slash_commands_and_scrollback_cap` | GREEN |
 | `REQ-05-004` | `TC-05-004` | boundary | `fixtures/api/lean_build_smoke.json` | `rust/crates/conformance-tests/tests/slice_05.rs::tc_05_004_lean_build_subcommands_smoke` | GREEN |
+
+## Cross-Slice End-to-End Integration Tests (`TC-E2E-*`)
+
+| TC ID | Covers | Category | Fixture(s) | Rust Test Path | Status |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+| `TC-E2E-001` | `REQ-01-001`, `REQ-01-003`, `REQ-01-004`, `REQ-02-001`, `REQ-02-002`, `REQ-03-001`, `REQ-04-006` | e2e | `fixtures/wire/responses_sse_turn.json` | `rust/crates/conformance-tests/tests/e2e_workflows.rs::tc_e2e_001_cold_start_headless_cli_json_workflow` | GREEN |
+| `TC-E2E-002` | `REQ-01-014`, `REQ-02-004`, `REQ-02-005`, `REQ-03-001`, `REQ-04-006` | e2e | inline multi-turn SSE fixture | `rust/crates/conformance-tests/tests/e2e_workflows.rs::tc_e2e_002_stateful_bash_tool_execution_and_resume` | GREEN |
+| `TC-E2E-003` | `REQ-04-003`, `REQ-04-004`, `REQ-04-005`, `REQ-05-001`, `REQ-05-002` | e2e | `fixtures/wire/server_auth_and_csrf.json`, `fixtures/wire/web_static_bootstrap.json` | `rust/crates/conformance-tests/tests/e2e_workflows.rs::tc_e2e_003_web_server_assets_security_sse_and_shutdown` | GREEN |
+| `TC-E2E-004` | `REQ-04-007`, `REQ-04-008` | e2e | `fixtures/wire/acp_rpc_session.json` | `rust/crates/conformance-tests/tests/e2e_workflows.rs::tc_e2e_004_acp_v1_stdio_json_rpc_lifecycle` | GREEN |
+| `TC-E2E-005` | `REQ-01-003`, `REQ-03-002`, `REQ-04-006` | e2e | `fixtures/data/config_invalid_compaction.json`, `fixtures/wire/provider_quirks_and_gateway.json` | `rust/crates/conformance-tests/tests/e2e_workflows.rs::tc_e2e_005_error_propagation_invalid_config_and_redirect` | GREEN |

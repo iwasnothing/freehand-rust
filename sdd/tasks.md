@@ -64,3 +64,15 @@
 - [x] **05.1** Verify embedded `assets/web/*` bootstrap & `freehand web --background` contract against Electron `desktop/` (`REQ-05-001`, `REQ-05-002`, `REQ-05-004`).
 - [x] **05.2** Implement feature-gated `crates/freehand-tui` (`--features tui`) with slash commands, keybindings, scrollback find, and terminal restoration (`REQ-05-003`).
 - [x] **05.3** Run full workspace verification: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`.
+
+---
+
+## Final Integration & Wiring Milestone (Mode 3 Part B)
+
+- **Spec**: `sdd/00-overview-and-scope.md`, `sdd/tests/e2e-test-cases.md`
+- **Tests**: `rust/crates/conformance-tests/tests/e2e_workflows.rs` (`TC-E2E-001`–`TC-E2E-005`)
+
+- [x] **INT.1** Wire `freehand-app` composition root (`main.rs` + `lib.rs`): headless `-p`/`--json`/`-c` agent loop calling `freehand-core`, `freehand-engine`, and `freehand-adapters` with real bash tool execution and session persistence.
+- [x] **INT.2** Wire real loopback `freehand web --json` / `--background` HTTP+SSE server serving embedded `assets/web/*`, Host/CSRF/Bearer security, `/api/ping`, `/api/state`, `/api/sessions/<sid>/events`, and graceful `/api/shutdown`.
+- [x] **INT.3** Wire real `freehand acp` stdio JSON-RPC server (`initialize`, `session/new`, `session/load`, `session/cancel`, clean EOF shutdown).
+- [x] **INT.4** Pass dead-code audit (`cargo clippy --workspace --all-targets -- -D warnings -D dead_code`) and full `cargo test --workspace` including all `TC-E2E-*` tests.

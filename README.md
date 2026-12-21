@@ -74,7 +74,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - **Graphify Structural Coverage**: `246/246` Leiden communities and `51/51` upstream Python modules mapped with zero silent omissions (`sdd/00-overview-and-scope.md`).
 - **Requirement Coverage**: `46/46` (`100%`) `REQ-*` clauses mapped to `50` `TC-*` test cases in [`sdd/tests/traceability.md`](sdd/tests/traceability.md).
-- **Test Status**: `49 passed, 0 failed` (`46` conformance tests across `slice_01`–`slice_05` + `3` `proptest` suites) + `1` `#[ignore]` differential parity test (`TC-04-009`).
+- **Test Status**: `54 passed, 0 failed` (`46` slice conformance tests + `3` `proptest` suites + `5` real-binary end-to-end tests in `e2e_workflows.rs`) + `1` `#[ignore]` differential parity test (`TC-04-009`). Verified with `cargo clippy --workspace --all-targets -- -D warnings -D dead_code`.
 
 ## License
 
