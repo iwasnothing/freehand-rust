@@ -1,0 +1,801 @@
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+pub const DEFAULT_ENDPOINT_URL: &str = "http://localhost:30008/v1";
+pub const DEFAULT_MODEL_ID: &str = "RadixArk/Qwen4-35B-A3B-NVFP4";
+pub const DEFAULT_PROVIDER: &str = "openai-chat";
+pub const DEFAULT_STALL_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 5;
+pub const DEFAULT_MAX_ITERATIONS: u32 = 5;
+pub const DEFAULT_MAX_CONCURRENT_AGENTS: usize = 2;
+pub const DEFAULT_MAX_REVIEW_REJECTIONS: u32 = 3;
+
+#[derive(Debug, Error)]
+pub enum GuiError {
+    #[error("io error: {0}")]
+    Io(String),
+    #[error("invalid state: {0}")]
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, GuiError>;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Column {
+    ToDo,
+    InProgress,
+    Blocked,
+    AgentReview,
+    HumanReview,
+    Done,
+}
+
+impl Column {
+    pub const ALL: [Column; 6] = [
+        Column::ToDo,
+        Column::InProgress,
+        Column::Blocked,
+        Column::AgentReview,
+        Column::HumanReview,
+        Column::Done,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Column::ToDo => "To-Do",
+            Column::InProgress => "In Progress",
+            Column::Blocked => "Blocked",
+            Column::AgentReview => "Agent Review",
+            Column::HumanReview => "Human Review",
+            Column::Done => "Done",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Column::ToDo => "to-do",
+            Column::InProgress => "in-progress",
+            Column::Blocked => "blocked",
+            Column::AgentReview => "agent-review",
+            Column::HumanReview => "human-review",
+            Column::Done => "done",
+        }
+    }
+
+    pub fn accent_hex(self) -> u32 {
+        match self {
+            Column::ToDo => 0x94a3b8,
+            Column::InProgress => 0x38bdf8,
+            Column::Blocked => 0xf87171,
+            Column::AgentReview => 0xc084fc,
+            Column::HumanReview => 0xfbbf24,
+            Column::Done => 0x34d399,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceKind {
+    StatusChange,
+    Plan,
+    Step,
+    ToolCall,
+    ToolOutput,
+    SelfReview,
+    AgentReview,
+    GapAnalysis,
+    Error,
+    System,
+}
+
+impl TraceKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            TraceKind::StatusChange => "STATUS",
+            TraceKind::Plan => "PLAN",
+            TraceKind::Step => "STEP",
+            TraceKind::ToolCall => "BASH",
+            TraceKind::ToolOutput => "OUTPUT",
+            TraceKind::SelfReview => "SELF-REVIEW",
+            TraceKind::AgentReview => "AGENT-REVIEW",
+            TraceKind::GapAnalysis => "GAP ANALYSIS",
+            TraceKind::Error => "ERROR",
+            TraceKind::System => "SYSTEM",
+        }
+    }
+
+    pub fn badge_hex(&self) -> u32 {
+        match self {
+            TraceKind::StatusChange => 0x64748b,
+            TraceKind::Plan => 0x38bdf8,
+            TraceKind::Step => 0x818cf8,
+            TraceKind::ToolCall => 0x2dd4bf,
+            TraceKind::ToolOutput => 0x475569,
+            TraceKind::SelfReview => 0xa78bfa,
+            TraceKind::AgentReview => 0xc084fc,
+            TraceKind::GapAnalysis => 0xf59e0b,
+            TraceKind::Error => 0xef4444,
+            TraceKind::System => 0x64748b,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceEntry {
+    pub timestamp_ms: u64,
+    pub iteration: u32,
+    pub kind: TraceKind,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewComment {
+    pub id: String,
+    pub author: String,
+    pub timestamp_ms: u64,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ticket {
+    pub id: String,
+    pub objective: String,
+    pub description: String,
+    pub acceptance_criteria: String,
+    pub workspace_dir: PathBuf,
+    pub column: Column,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub last_heartbeat_ms: Option<u64>,
+    pub current_iteration: u32,
+    pub review_rejections: u32,
+    pub active_run_id: Option<String>,
+    pub blocked_reason: Option<String>,
+    pub latest_plan: Option<String>,
+    pub latest_gap_analysis: Option<String>,
+    #[serde(default)]
+    pub trace: Vec<TraceEntry>,
+    #[serde(default)]
+    pub comments: Vec<ReviewComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KanbanConfig {
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    #[serde(default = "default_endpoint_url")]
+    pub endpoint_url: String,
+    #[serde(default = "default_model_id")]
+    pub model_id: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_stall_timeout")]
+    pub stall_timeout_secs: u64,
+    #[serde(default = "default_scan_interval")]
+    pub scan_interval_secs: u64,
+    #[serde(default = "default_max_iterations")]
+    pub max_iterations: u32,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_agents: usize,
+    #[serde(default = "default_max_rejections")]
+    pub max_review_rejections: u32,
+}
+
+fn default_provider() -> String {
+    DEFAULT_PROVIDER.to_string()
+}
+fn default_endpoint_url() -> String {
+    std::env::var("LOCAL_LLM_API_BASE").unwrap_or_else(|_| DEFAULT_ENDPOINT_URL.to_string())
+}
+fn default_model_id() -> String {
+    std::env::var("LOCAL_LLM_MODEL").unwrap_or_else(|_| DEFAULT_MODEL_ID.to_string())
+}
+fn default_stall_timeout() -> u64 {
+    DEFAULT_STALL_TIMEOUT_SECS
+}
+fn default_scan_interval() -> u64 {
+    DEFAULT_SCAN_INTERVAL_SECS
+}
+fn default_max_iterations() -> u32 {
+    DEFAULT_MAX_ITERATIONS
+}
+fn default_max_concurrent() -> usize {
+    DEFAULT_MAX_CONCURRENT_AGENTS
+}
+fn default_max_rejections() -> u32 {
+    DEFAULT_MAX_REVIEW_REJECTIONS
+}
+
+impl Default for KanbanConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_provider(),
+            endpoint_url: default_endpoint_url(),
+            model_id: default_model_id(),
+            api_key_env: None,
+            stall_timeout_secs: DEFAULT_STALL_TIMEOUT_SECS,
+            scan_interval_secs: DEFAULT_SCAN_INTERVAL_SECS,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            max_concurrent_agents: DEFAULT_MAX_CONCURRENT_AGENTS,
+            max_review_rejections: DEFAULT_MAX_REVIEW_REJECTIONS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoardState {
+    pub next_seq: u64,
+    pub tickets: Vec<Ticket>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoardSnapshot {
+    pub revision: u64,
+    pub tickets: Vec<Ticket>,
+    pub config: KanbanConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub target_column: Column,
+    pub blocked_reason: Option<String>,
+    pub increment_rejections: bool,
+    pub reset_rejections: bool,
+    pub summary_title: String,
+    pub summary_detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTicketInput {
+    pub objective: String,
+    pub description: String,
+    pub acceptance_criteria: String,
+    pub workspace_dir: PathBuf,
+}
+
+struct StoreInner {
+    home: PathBuf,
+    kanban_dir: PathBuf,
+    state: Mutex<BoardState>,
+    config: Mutex<KanbanConfig>,
+    revision: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct BoardStore {
+    inner: Arc<StoreInner>,
+}
+
+impl BoardStore {
+    pub fn open(home: &Path) -> Result<Self> {
+        let kanban_dir = home.join("kanban");
+        std::fs::create_dir_all(&kanban_dir).map_err(|e| GuiError::Io(e.to_string()))?;
+
+        let board_path = kanban_dir.join("board.json");
+        let state = if board_path.exists() {
+            let raw =
+                std::fs::read_to_string(&board_path).map_err(|e| GuiError::Io(e.to_string()))?;
+            serde_json::from_str::<BoardState>(&raw).unwrap_or_default()
+        } else {
+            BoardState::default()
+        };
+
+        let cfg_path = kanban_dir.join("config.json");
+        let config = if cfg_path.exists() {
+            let raw =
+                std::fs::read_to_string(&cfg_path).map_err(|e| GuiError::Io(e.to_string()))?;
+            serde_json::from_str::<KanbanConfig>(&raw).unwrap_or_default()
+        } else {
+            seed_config_from_user_home(home)
+        };
+
+        let store = Self {
+            inner: Arc::new(StoreInner {
+                home: home.to_path_buf(),
+                kanban_dir,
+                state: Mutex::new(state),
+                config: Mutex::new(config),
+                revision: AtomicU64::new(1),
+            }),
+        };
+        store.persist_config()?;
+        Ok(store)
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.inner.home
+    }
+
+    pub fn kanban_dir(&self) -> &Path {
+        &self.inner.kanban_dir
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.load(Ordering::Acquire)
+    }
+
+    fn bump(&self) {
+        self.inner.revision.fetch_add(1, Ordering::Release);
+    }
+
+    fn persist_state_locked(&self, state: &BoardState) -> Result<()> {
+        let path = self.inner.kanban_dir.join("board.json");
+        let encoded =
+            serde_json::to_string_pretty(state).map_err(|e| GuiError::Io(e.to_string()))?;
+        atomic_write(&path, encoded.as_bytes())
+    }
+
+    fn persist_config(&self) -> Result<()> {
+        let cfg = self.inner.config.lock().unwrap().clone();
+        let path = self.inner.kanban_dir.join("config.json");
+        let encoded =
+            serde_json::to_string_pretty(&cfg).map_err(|e| GuiError::Io(e.to_string()))?;
+        atomic_write(&path, encoded.as_bytes())
+    }
+
+    pub fn snapshot(&self) -> BoardSnapshot {
+        let tickets = self.inner.state.lock().unwrap().tickets.clone();
+        let config = self.inner.config.lock().unwrap().clone();
+        BoardSnapshot {
+            revision: self.revision(),
+            tickets,
+            config,
+        }
+    }
+
+    pub fn config(&self) -> KanbanConfig {
+        self.inner.config.lock().unwrap().clone()
+    }
+
+    pub fn update_config(&self, mut cfg: KanbanConfig) -> Result<()> {
+        cfg.endpoint_url = cfg.endpoint_url.trim().to_string();
+        cfg.model_id = cfg.model_id.trim().to_string();
+        if cfg.endpoint_url.is_empty() {
+            return Err(GuiError::Invalid(
+                "LLM provider endpoint URL cannot be empty".into(),
+            ));
+        }
+        if cfg.model_id.is_empty() {
+            return Err(GuiError::Invalid("Model ID cannot be empty".into()));
+        }
+        if cfg.stall_timeout_secs < 1 {
+            return Err(GuiError::Invalid(
+                "Stall timeout must be at least 1 second".into(),
+            ));
+        }
+        if cfg.max_iterations == 0 {
+            cfg.max_iterations = 1;
+        }
+        if cfg.max_concurrent_agents == 0 {
+            cfg.max_concurrent_agents = 1;
+        }
+        if cfg.scan_interval_secs == 0 {
+            cfg.scan_interval_secs = 1;
+        }
+        if cfg
+            .api_key_env
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            cfg.api_key_env = None;
+        }
+        {
+            let mut guard = self.inner.config.lock().unwrap();
+            *guard = cfg;
+        }
+        self.persist_config()?;
+        self.bump();
+        Ok(())
+    }
+
+    pub fn create_ticket(&self, input: NewTicketInput) -> Result<Ticket> {
+        let objective = input.objective.trim().to_string();
+        let description = input.description.trim().to_string();
+        let acceptance_criteria = input.acceptance_criteria.trim().to_string();
+        if objective.is_empty() {
+            return Err(GuiError::Invalid("Objective is required".into()));
+        }
+        if acceptance_criteria.is_empty() {
+            return Err(GuiError::Invalid("Acceptance criteria is required".into()));
+        }
+        if input.workspace_dir.as_os_str().is_empty() {
+            return Err(GuiError::Invalid("Workspace folder is required".into()));
+        }
+
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.next_seq += 1;
+        let id = format!("FH-{:03}", guard.next_seq);
+        let ticket = Ticket {
+            id,
+            objective,
+            description,
+            acceptance_criteria,
+            workspace_dir: input.workspace_dir,
+            column: Column::ToDo,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+            last_heartbeat_ms: None,
+            current_iteration: 0,
+            review_rejections: 0,
+            active_run_id: None,
+            blocked_reason: None,
+            latest_plan: None,
+            latest_gap_analysis: None,
+            trace: vec![TraceEntry {
+                timestamp_ms: ts,
+                iteration: 0,
+                kind: TraceKind::StatusChange,
+                title: "Ticket created".into(),
+                detail: "Added to To-Do queue.".into(),
+            }],
+            comments: Vec::new(),
+        };
+        guard.tickets.push(ticket.clone());
+        self.persist_state_locked(&guard)?;
+        drop(guard);
+        self.bump();
+        Ok(ticket)
+    }
+
+    pub fn get_ticket(&self, ticket_id: &str) -> Option<Ticket> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .tickets
+            .iter()
+            .find(|t| t.id == ticket_id)
+            .cloned()
+    }
+
+    pub fn delete_ticket(&self, ticket_id: &str) -> Result<bool> {
+        let mut guard = self.inner.state.lock().unwrap();
+        let before = guard.tickets.len();
+        guard.tickets.retain(|t| t.id != ticket_id);
+        let removed = guard.tickets.len() < before;
+        if removed {
+            self.persist_state_locked(&guard)?;
+            drop(guard);
+            self.bump();
+        }
+        Ok(removed)
+    }
+
+    /// Moves a ticket manually (from UI drag-and-drop or quick action).
+    /// Returns `true` if the column changed and any active worker should be cancelled.
+    pub fn move_ticket_manual(&self, ticket_id: &str, target: Column) -> Result<bool> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+            return Ok(false);
+        };
+        if ticket.column == target {
+            return Ok(false);
+        }
+        let from = ticket.column;
+        ticket.column = target;
+        ticket.updated_at_ms = ts;
+        ticket.active_run_id = None;
+        ticket.last_heartbeat_ms = None;
+        if target == Column::ToDo {
+            ticket.blocked_reason = None;
+            ticket.review_rejections = 0;
+        }
+        ticket.trace.push(TraceEntry {
+            timestamp_ms: ts,
+            iteration: ticket.current_iteration,
+            kind: TraceKind::StatusChange,
+            title: format!("Moved {} -> {}", from.label(), target.label()),
+            detail: "Manual move by user.".into(),
+        });
+        self.persist_state_locked(&guard)?;
+        drop(guard);
+        self.bump();
+        Ok(true)
+    }
+
+    /// Assigns an agent run to a ticket (transitioning ToDo -> InProgress, or attaching to an orphan).
+    pub fn start_agent_run(
+        &self,
+        ticket_id: &str,
+        expected_column: Column,
+        target_column: Column,
+        run_id: &str,
+        system_note: &str,
+    ) -> Result<bool> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+            return Ok(false);
+        };
+        if ticket.column != expected_column {
+            return Ok(false);
+        }
+        ticket.column = target_column;
+        ticket.active_run_id = Some(run_id.to_string());
+        ticket.last_heartbeat_ms = Some(ts);
+        ticket.updated_at_ms = ts;
+        ticket.blocked_reason = None;
+        ticket.trace.push(TraceEntry {
+            timestamp_ms: ts,
+            iteration: ticket.current_iteration,
+            kind: TraceKind::StatusChange,
+            title: format!("Queue -> {}", target_column.label()),
+            detail: system_note.to_string(),
+        });
+        self.persist_state_locked(&guard)?;
+        drop(guard);
+        self.bump();
+        Ok(true)
+    }
+
+    /// Transitions a ticket on behalf of an active run, guarding against stale/cancelled runs.
+    pub fn complete_agent_run(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        outcome: RunOutcome,
+    ) -> Result<bool> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+            return Ok(false);
+        };
+        if ticket.active_run_id.as_deref() != Some(run_id) {
+            return Ok(false);
+        }
+        ticket.column = outcome.target_column;
+        ticket.active_run_id = None;
+        ticket.last_heartbeat_ms = None;
+        ticket.updated_at_ms = ts;
+        ticket.blocked_reason = outcome.blocked_reason;
+        if outcome.increment_rejections {
+            ticket.review_rejections += 1;
+        }
+        if outcome.reset_rejections {
+            ticket.review_rejections = 0;
+        }
+        ticket.trace.push(TraceEntry {
+            timestamp_ms: ts,
+            iteration: ticket.current_iteration,
+            kind: TraceKind::StatusChange,
+            title: outcome.summary_title,
+            detail: outcome.summary_detail,
+        });
+        self.persist_state_locked(&guard)?;
+        drop(guard);
+        self.bump();
+        Ok(true)
+    }
+
+    pub fn mark_stalled(&self, ticket_id: &str, timeout_secs: u64) -> Result<bool> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+            return Ok(false);
+        };
+        let reason = format!("Agent stalled (no update for >{timeout_secs}s)");
+        ticket.column = Column::Blocked;
+        ticket.active_run_id = None;
+        ticket.last_heartbeat_ms = None;
+        ticket.updated_at_ms = ts;
+        ticket.blocked_reason = Some(reason.clone());
+        ticket.trace.push(TraceEntry {
+            timestamp_ms: ts,
+            iteration: ticket.current_iteration,
+            kind: TraceKind::Error,
+            title: "Moved to Blocked (stalled)".into(),
+            detail: reason,
+        });
+        self.persist_state_locked(&guard)?;
+        drop(guard);
+        self.bump();
+        Ok(true)
+    }
+
+    pub fn is_run_active(&self, ticket_id: &str, run_id: &str) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .tickets
+            .iter()
+            .find(|t| t.id == ticket_id)
+            .is_some_and(|t| t.active_run_id.as_deref() == Some(run_id))
+    }
+
+    pub fn touch_heartbeat(&self, ticket_id: &str, run_id: &str) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+            }
+        }
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn set_iteration(&self, ticket_id: &str, run_id: &str, iteration: u32) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.current_iteration = iteration;
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+                self.persist_state_locked(&guard)?;
+            }
+        }
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn set_latest_plan(&self, ticket_id: &str, run_id: &str, plan: String) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.latest_plan = Some(plan);
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+                self.persist_state_locked(&guard)?;
+            }
+        }
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn set_latest_gap(&self, ticket_id: &str, run_id: &str, gap: String) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.latest_gap_analysis = Some(gap);
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+                self.persist_state_locked(&guard)?;
+            }
+        }
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn append_trace(
+        &self,
+        ticket_id: &str,
+        run_id: Option<&str>,
+        iteration: u32,
+        kind: TraceKind,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if let Some(rid) = run_id {
+                if ticket.active_run_id.as_deref() != Some(rid) {
+                    return Ok(());
+                }
+                ticket.last_heartbeat_ms = Some(ts);
+            }
+            ticket.updated_at_ms = ts;
+            ticket.trace.push(TraceEntry {
+                timestamp_ms: ts,
+                iteration,
+                kind,
+                title: title.into(),
+                detail: detail.into(),
+            });
+            self.persist_state_locked(&guard)?;
+            drop(guard);
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn add_comment(
+        &self,
+        ticket_id: &str,
+        author: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Result<Option<ReviewComment>> {
+        let body = body.into().trim().to_string();
+        if body.is_empty() {
+            return Err(GuiError::Invalid("Comment cannot be empty".into()));
+        }
+        let author = author.into();
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+            return Ok(None);
+        };
+        let comment = ReviewComment {
+            id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+            author: author.clone(),
+            timestamp_ms: ts,
+            body: body.clone(),
+        };
+        ticket.comments.push(comment.clone());
+        ticket.updated_at_ms = ts;
+        ticket.trace.push(TraceEntry {
+            timestamp_ms: ts,
+            iteration: ticket.current_iteration,
+            kind: if author == "human" {
+                TraceKind::System
+            } else {
+                TraceKind::GapAnalysis
+            },
+            title: format!("Comment from {author}"),
+            detail: body,
+        });
+        self.persist_state_locked(&guard)?;
+        drop(guard);
+        self.bump();
+        Ok(Some(comment))
+    }
+
+    /// Test helper: force a ticket's heartbeat timestamp backwards in time.
+    pub fn force_heartbeat_ms(&self, ticket_id: &str, heartbeat_ms: u64) {
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            ticket.last_heartbeat_ms = Some(heartbeat_ms);
+        }
+        drop(guard);
+        self.bump();
+    }
+}
+
+fn seed_config_from_user_home(home: &Path) -> KanbanConfig {
+    let mut cfg = KanbanConfig::default();
+    let user_cfg_path = home.join("config.json");
+    if let Ok(raw) = std::fs::read_to_string(&user_cfg_path) {
+        if let Ok(uc) = freehand_core::config::parse_user_config(&raw) {
+            if let Some(p) = uc.provider {
+                cfg.provider = p;
+            }
+            if let Some(u) = uc.api_base {
+                cfg.endpoint_url = u;
+            }
+            if let Some(m) = uc.model {
+                cfg.model_id = m;
+            }
+            if uc.api_key_env.is_some() {
+                cfg.api_key_env = uc.api_key_env;
+            }
+        }
+    }
+    cfg
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
+    let mut f = std::fs::File::create(&tmp).map_err(|e| GuiError::Io(e.to_string()))?;
+    f.write_all(bytes)
+        .map_err(|e| GuiError::Io(e.to_string()))?;
+    f.sync_all().map_err(|e| GuiError::Io(e.to_string()))?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|e| GuiError::Io(e.to_string()))?;
+    Ok(())
+}

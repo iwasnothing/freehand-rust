@@ -5,6 +5,7 @@ members = [
     "crates/freehand-engine",
     "crates/freehand-adapters",
     "crates/freehand-tui",
+    "crates/freehand-gui",
     "crates/freehand-app",
     "crates/conformance-tests",
 ]
@@ -16,6 +17,8 @@ license = "MIT"
 
 [workspace.dependencies]
 crc32fast = "1"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 libc = "0.2"
 proptest = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }

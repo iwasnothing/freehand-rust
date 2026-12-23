@@ -1,0 +1,697 @@
+use crate::model::{now_ms, BoardSnapshot, BoardStore, Column, NewTicketInput, Ticket};
+use crate::scrum_master::ScrumMasterHandle;
+use crate::ui::config_modal::{render_config_modal, ConfigModalState};
+use crate::ui::detail_panel::{render_detail_panel, DetailPanelState};
+use crate::ui::ticket_modal::{render_create_ticket_modal, CreateTicketModalState};
+use gpui::{
+    div, prelude::*, px, rgb, rgba, size, AsyncApp, Context, Half, MouseButton, Pixels, Point,
+    Render, WeakEntity, Window,
+};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct TicketDrag {
+    pub ticket_id: String,
+    pub objective: String,
+    pub from_column: Column,
+    pub position: Point<Pixels>,
+}
+
+impl TicketDrag {
+    fn with_position(&self, position: Point<Pixels>) -> Self {
+        let mut copy = self.clone();
+        copy.position = position;
+        copy
+    }
+}
+
+impl Render for TicketDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let card_size = size(px(220.0), px(64.0));
+        div()
+            .pl(self.position.x - card_size.width.half())
+            .pt(self.position.y - card_size.height.half())
+            .child(
+                div()
+                    .w(card_size.width)
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgba(0x1e293bee))
+                    .border_2()
+                    .border_color(rgb(0x38bdf8))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0x38bdf8))
+                            .child(self.ticket_id.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xf8fafc))
+                            .overflow_hidden()
+                            .child(truncate_label(&self.objective, 48)),
+                    ),
+            )
+    }
+}
+
+pub struct KanbanApp {
+    store: BoardStore,
+    scrum: ScrumMasterHandle,
+    default_workspace: PathBuf,
+    snapshot: BoardSnapshot,
+    create_modal: Option<CreateTicketModalState>,
+    config_modal: Option<ConfigModalState>,
+    detail_panel: Option<DetailPanelState>,
+}
+
+impl KanbanApp {
+    pub fn new(
+        store: BoardStore,
+        scrum: ScrumMasterHandle,
+        default_workspace: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let snapshot = store.snapshot();
+        let sync_store = store.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut last_rev = sync_store.revision();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let cur_rev = sync_store.revision();
+                let updated = this.update(cx, |app, cx| {
+                    let has_active = app.scrum.active_count() > 0;
+                    if cur_rev != last_rev {
+                        last_rev = cur_rev;
+                        app.snapshot = app.store.snapshot();
+                        cx.notify();
+                    } else if has_active {
+                        // Refresh elapsed timers on active cards.
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            store,
+            scrum,
+            default_workspace,
+            snapshot,
+            create_modal: None,
+            config_modal: None,
+            detail_panel: None,
+        }
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.snapshot = self.store.snapshot();
+        cx.notify();
+    }
+
+    pub fn open_create_modal(&mut self, cx: &mut Context<Self>) {
+        self.config_modal = None;
+        self.detail_panel = None;
+        self.create_modal = Some(CreateTicketModalState::new(&self.default_workspace, cx));
+        cx.notify();
+    }
+
+    pub fn close_create_modal(&mut self, cx: &mut Context<Self>) {
+        self.create_modal = None;
+        cx.notify();
+    }
+
+    pub fn set_create_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(modal) = &self.create_modal {
+            let s = path.to_string_lossy().to_string();
+            modal
+                .workspace
+                .update(cx, |input, cx| input.set_text(s, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn submit_create_ticket(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        let objective = modal.objective.read(cx).text();
+        let description = modal.description.read(cx).text();
+        let acceptance_criteria = modal.acceptance_criteria.read(cx).text();
+        let ws_raw = modal.workspace.read(cx).text();
+        let workspace_dir = PathBuf::from(ws_raw.trim());
+
+        if !workspace_dir.exists() {
+            modal.error = Some(format!(
+                "Workspace directory does not exist: {}",
+                workspace_dir.display()
+            ));
+            cx.notify();
+            return;
+        }
+        if !workspace_dir.is_dir() {
+            modal.error = Some(format!(
+                "Workspace path is not a directory: {}",
+                workspace_dir.display()
+            ));
+            cx.notify();
+            return;
+        }
+
+        match self.store.create_ticket(NewTicketInput {
+            objective,
+            description,
+            acceptance_criteria,
+            workspace_dir,
+        }) {
+            Ok(_) => {
+                self.create_modal = None;
+                self.scrum.wake();
+                self.refresh(cx);
+            }
+            Err(err) => {
+                modal.error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn open_config_modal(&mut self, cx: &mut Context<Self>) {
+        self.create_modal = None;
+        self.detail_panel = None;
+        let cfg = self.store.config();
+        self.config_modal = Some(ConfigModalState::from_config(&cfg, cx));
+        cx.notify();
+    }
+
+    pub fn close_config_modal(&mut self, cx: &mut Context<Self>) {
+        self.config_modal = None;
+        cx.notify();
+    }
+
+    pub fn set_config_provider(&mut self, provider: String, cx: &mut Context<Self>) {
+        if let Some(modal) = self.config_modal.as_mut() {
+            modal.provider = provider;
+        }
+        cx.notify();
+    }
+
+    pub fn submit_config(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.config_modal.as_mut() else {
+            return;
+        };
+        let mut cfg = self.store.config();
+        cfg.provider = modal.provider.clone();
+        cfg.endpoint_url = modal.endpoint_url.read(cx).text();
+        cfg.model_id = modal.model_id.read(cx).text();
+        let key_env = modal.api_key_env.read(cx).text();
+        cfg.api_key_env = if key_env.trim().is_empty() {
+            None
+        } else {
+            Some(key_env.trim().to_string())
+        };
+
+        let stall_raw = modal.stall_timeout_secs.read(cx).text();
+        match stall_raw.trim().parse::<u64>() {
+            Ok(v) if v >= 5 => cfg.stall_timeout_secs = v,
+            _ => {
+                modal.error = Some("Stall timeout must be an integer >= 5 seconds.".into());
+                cx.notify();
+                return;
+            }
+        }
+
+        let iter_raw = modal.max_iterations.read(cx).text();
+        match iter_raw.trim().parse::<u32>() {
+            Ok(v) if v >= 1 => cfg.max_iterations = v,
+            _ => {
+                modal.error = Some("Max iterations must be an integer >= 1.".into());
+                cx.notify();
+                return;
+            }
+        }
+
+        let conc_raw = modal.max_concurrent_agents.read(cx).text();
+        match conc_raw.trim().parse::<usize>() {
+            Ok(v) if v >= 1 => cfg.max_concurrent_agents = v,
+            _ => {
+                modal.error = Some("Max concurrent agents must be an integer >= 1.".into());
+                cx.notify();
+                return;
+            }
+        }
+
+        match self.store.update_config(cfg) {
+            Ok(()) => {
+                self.config_modal = None;
+                self.scrum.wake();
+                self.refresh(cx);
+            }
+            Err(err) => {
+                modal.error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn open_detail_panel(&mut self, ticket_id: String, cx: &mut Context<Self>) {
+        self.create_modal = None;
+        self.config_modal = None;
+        self.detail_panel = Some(DetailPanelState::new(ticket_id, cx));
+        cx.notify();
+    }
+
+    pub fn close_detail_panel(&mut self, cx: &mut Context<Self>) {
+        self.detail_panel = None;
+        cx.notify();
+    }
+
+    pub fn move_ticket_and_sync(
+        &mut self,
+        ticket_id: &str,
+        target: Column,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .store
+            .move_ticket_manual(ticket_id, target)
+            .unwrap_or(false)
+        {
+            self.scrum.cancel_ticket(ticket_id);
+            self.scrum.wake();
+            self.refresh(cx);
+        }
+    }
+
+    pub fn delete_ticket_and_close(&mut self, ticket_id: &str, cx: &mut Context<Self>) {
+        self.scrum.cancel_ticket(ticket_id);
+        let _ = self.store.delete_ticket(ticket_id);
+        self.detail_panel = None;
+        self.refresh(cx);
+    }
+
+    pub fn submit_comment(&mut self, ticket_id: &str, move_to_todo: bool, cx: &mut Context<Self>) {
+        let Some(panel) = self.detail_panel.as_mut() else {
+            return;
+        };
+        let body = panel.comment_input.read(cx).text();
+        match self.store.add_comment(ticket_id, "human", body) {
+            Ok(_) => {
+                panel.error = None;
+                panel.comment_input.update(cx, |input, cx| input.clear(cx));
+                if move_to_todo {
+                    let _ = self.store.move_ticket_manual(ticket_id, Column::ToDo);
+                    self.scrum.cancel_ticket(ticket_id);
+                    self.scrum.wake();
+                }
+                self.refresh(cx);
+            }
+            Err(err) => {
+                panel.error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_card(&self, ticket: &Ticket, cx: &mut Context<Self>) -> impl IntoElement {
+        let tid = ticket.id.clone();
+        let tid_click = tid.clone();
+        let drag_payload = TicketDrag {
+            ticket_id: ticket.id.clone(),
+            objective: ticket.objective.clone(),
+            from_column: ticket.column,
+            position: Point::default(),
+        };
+        let ws_name = ticket
+            .workspace_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| ticket.workspace_dir.to_string_lossy().to_string());
+        let accent = rgb(ticket.column.accent_hex());
+
+        let heartbeat_label = ticket.last_heartbeat_ms.map(|hb| {
+            let elapsed_s = now_ms().saturating_sub(hb) / 1_000;
+            format!("active • {elapsed_s}s ago")
+        });
+
+        div()
+            .id(gpui::SharedString::from(format!("card-{tid}")))
+            .w_full()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(0x1e293b))
+            .border_1()
+            .border_color(rgb(0x334155))
+            .hover(|s| s.border_color(accent).bg(rgb(0x263449)))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_drag(drag_payload, |info: &TicketDrag, pos, _, cx| {
+                cx.new(|_| info.with_position(pos))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.open_detail_panel(tid_click.clone(), cx);
+                }),
+            )
+            // Top row: ID + live indicator
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(accent)
+                            .child(ticket.id.clone()),
+                    )
+                    .when_some(heartbeat_label, |this, lbl| {
+                        this.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgba(0x38bdf822))
+                                .text_xs()
+                                .text_color(rgb(0x7dd3fc))
+                                .child(lbl),
+                        )
+                    }),
+            )
+            // Objective
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(0xf8fafc))
+                    .child(truncate_label(&ticket.objective, 96)),
+            )
+            // Blocked reason if present
+            .when_some(ticket.blocked_reason.clone(), |this, reason| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgba(0xef444422))
+                        .text_xs()
+                        .text_color(rgb(0xfca5a5))
+                        .child(truncate_label(&reason, 80)),
+                )
+            })
+            // Footer metadata
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(format!("📁 {ws_name}"))
+                    .child(format!(
+                        "i{} • {}t{}",
+                        ticket.current_iteration,
+                        ticket.trace.len(),
+                        if ticket.comments.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" • 💬{}", ticket.comments.len())
+                        }
+                    )),
+            )
+    }
+}
+
+impl Render for KanbanApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_workers = self.scrum.active_count();
+        let cfg = &self.snapshot.config;
+        let model_badge = truncate_label(&cfg.model_id, 36);
+        let timeout_badge = format!(
+            "scan {}s • stall {}s • max {} agents",
+            cfg.scan_interval_secs, cfg.stall_timeout_secs, cfg.max_concurrent_agents
+        );
+
+        let selected_ticket = self.detail_panel.as_ref().and_then(|p| {
+            self.snapshot
+                .tickets
+                .iter()
+                .find(|t| t.id == p.ticket_id)
+                .cloned()
+        });
+
+        div()
+            .relative()
+            .size_full()
+            .bg(rgb(0x020617))
+            .text_color(rgb(0xf8fafc))
+            .flex()
+            .flex_col()
+            // Top Header
+            .child(
+                div()
+                    .h(px(56.0))
+                    .px_5()
+                    .bg(rgb(0x0f172a))
+                    .border_b_1()
+                    .border_color(rgb(0x1e293b))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0xf8fafc))
+                                    .child("FreeHand Agent Kanban"),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(if active_workers > 0 {
+                                        rgba(0x38bdf822)
+                                    } else {
+                                        rgb(0x1e293b)
+                                    })
+                                    .border_1()
+                                    .border_color(if active_workers > 0 {
+                                        rgb(0x38bdf8)
+                                    } else {
+                                        rgb(0x334155)
+                                    })
+                                    .text_xs()
+                                    .text_color(if active_workers > 0 {
+                                        rgb(0x7dd3fc)
+                                    } else {
+                                        rgb(0x94a3b8)
+                                    })
+                                    .child(format!("Scrum Master • {active_workers} active")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(format!("{model_badge}  |  {timeout_badge}")),
+                            )
+                            .child(
+                                div()
+                                    .id("open-config-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(rgb(0x1e293b))
+                                    .border_1()
+                                    .border_color(rgb(0x334155))
+                                    .hover(|s| s.bg(rgb(0x334155)))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(0xf1f5f9))
+                                    .cursor_pointer()
+                                    .child("⚙ Config")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.open_config_modal(cx)),
+                                    ),
+                            ),
+                    ),
+            )
+            // 6-Column Kanban Grid
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
+                    .children(Column::ALL.into_iter().enumerate().map(|(col_ix, col)| {
+                        let col_tickets: Vec<Ticket> = self
+                            .snapshot
+                            .tickets
+                            .iter()
+                            .filter(|t| t.column == col)
+                            .cloned()
+                            .collect();
+                        let accent = rgb(col.accent_hex());
+
+                        div()
+                            .id(("col-drop", col_ix))
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .h_full()
+                            .rounded_xl()
+                            .bg(rgb(0x0f172a))
+                            .border_1()
+                            .border_color(rgb(0x1e293b))
+                            .drag_over::<TicketDrag>(|style, _, _, _| {
+                                style
+                                    .bg(rgb(0x172554))
+                                    .border_2()
+                                    .border_color(rgb(0x38bdf8))
+                            })
+                            .on_drop(cx.listener(move |this, drag: &TicketDrag, _, cx| {
+                                this.move_ticket_and_sync(&drag.ticket_id, col, cx);
+                            }))
+                            .flex()
+                            .flex_col()
+                            // Column Header
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_2p5()
+                                    .border_b_1()
+                                    .border_color(rgb(0x1e293b))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(8.0))
+                                                    .h(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(accent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xe2e8f0))
+                                                    .child(col.label()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(rgb(0x1e293b))
+                                            .text_xs()
+                                            .text_color(rgb(0x94a3b8))
+                                            .child(col_tickets.len().to_string()),
+                                    ),
+                            )
+                            // Scrollable Card List
+                            .child(
+                                div()
+                                    .id(("col-scroll", col_ix))
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .p_2p5()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .children(
+                                        col_tickets
+                                            .iter()
+                                            .map(|ticket| self.render_card(ticket, cx)),
+                                    ),
+                            )
+                    })),
+            )
+            // Floating '+' Action Button (Lower-Right Corner)
+            .child(
+                div()
+                    .id("fab-create-ticket")
+                    .absolute()
+                    .right_6()
+                    .bottom_6()
+                    .w(px(56.0))
+                    .h(px(56.0))
+                    .rounded_full()
+                    .bg(rgb(0x0284c7))
+                    .hover(|s| s.bg(rgb(0x0ea5e9)))
+                    .border_2()
+                    .border_color(rgb(0x38bdf8))
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_2xl()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(0xffffff))
+                    .cursor_pointer()
+                    .child("+")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.open_create_modal(cx)),
+                    ),
+            )
+            // Overlays / Modals
+            .when_some(self.create_modal.as_ref(), |this, modal| {
+                this.child(render_create_ticket_modal(modal, cx))
+            })
+            .when_some(self.config_modal.as_ref(), |this, modal| {
+                this.child(render_config_modal(modal, cx))
+            })
+            .when_some(
+                self.detail_panel.as_ref().zip(selected_ticket.as_ref()),
+                |this, (panel, ticket)| this.child(render_detail_panel(panel, ticket, cx)),
+            )
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}

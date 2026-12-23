@@ -10,6 +10,8 @@ use tokio::net::TcpListener;
 pub use freehand_adapters as adapters;
 pub use freehand_core as core;
 pub use freehand_engine as engine;
+#[cfg(feature = "gui")]
+pub use freehand_gui as gui;
 #[cfg(feature = "tui")]
 pub use freehand_tui as tui;
 
@@ -561,7 +563,7 @@ pub mod cli {
 
     const SUBCOMMANDS: &[&str] = &[
         "login", "logout", "status", "models", "sessions", "trace", "skills", "mcp", "acp", "web",
-        "stats", "doctor", "gc", "update", "check",
+        "ui", "gui", "stats", "doctor", "gc", "update", "check",
     ];
 
     #[derive(Debug, Clone, PartialEq, Eq)]

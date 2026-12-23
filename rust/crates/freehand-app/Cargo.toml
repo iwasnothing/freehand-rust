@@ -7,12 +7,14 @@ license.workspace = true
 [features]
 default = []
 tui = ["dep:freehand-tui"]
+gui = ["dep:freehand-gui"]
 
 [dependencies]
 freehand-core = { path = "../freehand-core" }
 freehand-engine = { path = "../freehand-engine" }
 freehand-adapters = { path = "../freehand-adapters" }
 freehand-tui = { path = "../freehand-tui", optional = true }
+freehand-gui = { path = "../freehand-gui", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

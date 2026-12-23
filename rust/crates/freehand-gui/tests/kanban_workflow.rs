@@ -1,0 +1,565 @@
+use freehand_adapters::{NormalizedResponse, NormalizedUsage};
+use freehand_gui::agent::{parse_review_verdict, LlmClient};
+use freehand_gui::model::{
+    BoardStore, Column, KanbanConfig, NewTicketInput, TraceKind, DEFAULT_MAX_CONCURRENT_AGENTS,
+};
+use freehand_gui::scrum_master::ScrumMaster;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::tempdir;
+
+fn empty_usage() -> NormalizedUsage {
+    NormalizedUsage {
+        input_tokens: 0,
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+    }
+}
+
+fn text_response(text: &str) -> NormalizedResponse {
+    NormalizedResponse {
+        status: "completed".into(),
+        model: "mock-model".into(),
+        output: serde_json::json!([{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}],
+        }]),
+        usage: empty_usage(),
+    }
+}
+
+fn bash_call_response(call_id: &str, cmd: &str) -> NormalizedResponse {
+    NormalizedResponse {
+        status: "completed".into(),
+        model: "mock-model".into(),
+        output: serde_json::json!([{
+            "type": "function_call",
+            "call_id": call_id,
+            "name": "bash",
+            "arguments": serde_json::json!({"command": cmd, "timeout_s": 10}).to_string(),
+        }]),
+        usage: empty_usage(),
+    }
+}
+
+struct RecordedCall {
+    _instructions: String,
+    user_prompt: String,
+}
+
+struct ScriptedLlm {
+    responses: Mutex<VecDeque<NormalizedResponse>>,
+    calls: Mutex<Vec<RecordedCall>>,
+    delay: Duration,
+}
+
+impl ScriptedLlm {
+    fn new(responses: Vec<NormalizedResponse>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(responses.into()),
+            calls: Mutex::new(Vec::new()),
+            delay: Duration::from_millis(0),
+        })
+    }
+
+    fn with_delay(responses: Vec<NormalizedResponse>, delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(responses.into()),
+            calls: Mutex::new(Vec::new()),
+            delay,
+        })
+    }
+
+    fn recorded_prompts(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.user_prompt.clone())
+            .collect()
+    }
+}
+
+impl LlmClient for ScriptedLlm {
+    fn invoke<'a>(
+        &'a self,
+        _cfg: &'a KanbanConfig,
+        _token: &'a str,
+        instructions: &'a str,
+        items: &'a [Value],
+        _tools: &'a [Value],
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<NormalizedResponse, String>> + Send + 'a>>
+    {
+        let user_prompt = items
+            .first()
+            .and_then(|v| v.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        self.calls.lock().unwrap().push(RecordedCall {
+            _instructions: instructions.to_string(),
+            user_prompt,
+        });
+        let delay = self.delay;
+        let next = self.responses.lock().unwrap().pop_front();
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(next.unwrap_or_else(|| {
+                text_response(r#"{"passed": true, "summary": "default ok", "gap_analysis": ""}"#)
+            }))
+        })
+    }
+}
+
+async fn wait_for_column(store: &BoardStore, ticket_id: &str, target: Column, max_wait: Duration) {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        if let Some(t) = store.get_ticket(ticket_id) {
+            if t.column == target {
+                return;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let cur = store.get_ticket(ticket_id).map(|t| (t.column, t.trace));
+            panic!("timed out waiting for ticket {ticket_id} to reach {target:?}; current={cur:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn ticket_crud_and_config_persistence() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    assert_eq!(
+        store.config().max_concurrent_agents,
+        DEFAULT_MAX_CONCURRENT_AGENTS
+    );
+
+    let mut cfg = store.config();
+    cfg.endpoint_url = "http://localhost:30008/v1".into();
+    cfg.model_id = "RadixArk/Qwen4-35B-A3B-NVFP4".into();
+    cfg.stall_timeout_secs = 90;
+    cfg.max_concurrent_agents = 3;
+    store.update_config(cfg.clone()).unwrap();
+
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Generate report".into(),
+            description: "Write report.txt".into(),
+            acceptance_criteria: "report.txt contains DONE".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+    assert_eq!(ticket.column, Column::ToDo);
+    assert_eq!(ticket.id, "FH-001");
+
+    // Reopen from disk and confirm persistence
+    let reopened = BoardStore::open(tmp.path()).unwrap();
+    assert_eq!(reopened.config(), cfg);
+    let loaded = reopened.get_ticket("FH-001").expect("persisted ticket");
+    assert_eq!(loaded.objective, "Generate report");
+    assert_eq!(loaded.workspace_dir, ws);
+    assert_eq!(loaded.column, Column::ToDo);
+}
+
+#[test]
+fn verdict_parser_handles_fenced_json_and_fallback() {
+    let fenced = "Here is my verdict:\n```json\n{\"passed\": false, \"summary\": \"Missing file\", \"gap_analysis\": \"Create output.txt\"}\n```";
+    let v = parse_review_verdict(fenced);
+    assert!(!v.passed);
+    assert_eq!(v.gap_analysis, "Create output.txt");
+
+    let fallback = "All checks passed.\nVERDICT: PASS";
+    let v2 = parse_review_verdict(fallback);
+    assert!(v2.passed);
+}
+
+#[tokio::test]
+async fn plan_execute_review_loop_with_gap_revision_and_real_bash() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.max_iterations = 3;
+    store.update_config(cfg).unwrap();
+
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Create artifact.txt with OK".into(),
+            description: "Use bash to write artifact.txt".into(),
+            acceptance_criteria: "artifact.txt contains OK".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+
+    let llm = ScriptedLlm::new(vec![
+        // Iter 1: Plan -> Execute (wrong content) -> Done -> Self-Review FAIL
+        text_response("1. Write initial file"),
+        bash_call_response("c1", "echo DRAFT > artifact.txt"),
+        text_response("Wrote DRAFT to artifact.txt"),
+        text_response(
+            r#"{"passed": false, "summary": "Wrong content", "gap_analysis": "artifact.txt has DRAFT instead of OK"}"#,
+        ),
+        // Iter 2: Revised Plan -> Execute (fixed content) -> Done -> Self-Review PASS
+        text_response("1. Replace DRAFT with OK in artifact.txt"),
+        bash_call_response("c2", "echo OK > artifact.txt"),
+        text_response("Updated artifact.txt with OK"),
+        text_response(
+            r#"{"passed": true, "summary": "artifact.txt now contains OK", "gap_analysis": ""}"#,
+        ),
+        // Independent Review Agent: inspect via bash -> PASS
+        bash_call_response("r1", "cat artifact.txt"),
+        text_response(
+            r#"{"passed": true, "summary": "Verified OK in artifact.txt", "gap_analysis": ""}"#,
+        ),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm.clone());
+    let sm = sm.with_scan_interval(Duration::from_millis(40));
+    let bg = tokio::spawn(sm.run_loop());
+
+    wait_for_column(
+        &store,
+        &ticket.id,
+        Column::HumanReview,
+        Duration::from_secs(5),
+    )
+    .await;
+    handle.shutdown();
+    let _ = bg.await;
+
+    let content = std::fs::read_to_string(ws.join("artifact.txt")).unwrap();
+    assert_eq!(content.trim(), "OK");
+
+    let final_ticket = store.get_ticket(&ticket.id).unwrap();
+    assert_eq!(final_ticket.current_iteration, 2);
+    assert!(final_ticket.trace.iter().any(|t| t.kind == TraceKind::Plan));
+    assert!(final_ticket
+        .trace
+        .iter()
+        .any(|t| t.kind == TraceKind::ToolCall));
+    assert!(final_ticket
+        .trace
+        .iter()
+        .any(|t| t.kind == TraceKind::ToolOutput));
+    assert!(final_ticket
+        .trace
+        .iter()
+        .any(|t| t.kind == TraceKind::GapAnalysis));
+    assert!(final_ticket
+        .trace
+        .iter()
+        .any(|t| t.kind == TraceKind::SelfReview));
+    assert!(final_ticket
+        .trace
+        .iter()
+        .any(|t| t.kind == TraceKind::AgentReview));
+
+    // Verify iteration 2's plan prompt received iteration 1's gap analysis
+    let prompts = llm.recorded_prompts();
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("artifact.txt has DRAFT instead of OK")),
+        "expected revised plan prompt to include prior gap analysis"
+    );
+}
+
+#[tokio::test]
+async fn max_iterations_exhausted_moves_ticket_to_blocked() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.max_iterations = 2;
+    store.update_config(cfg).unwrap();
+
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Impossible task".into(),
+            description: "Always fails review".into(),
+            acceptance_criteria: "Must pass".into(),
+            workspace_dir: ws,
+        })
+        .unwrap();
+
+    let llm = ScriptedLlm::new(vec![
+        // Iter 1
+        text_response("Plan 1"),
+        text_response("Attempt 1 done"),
+        text_response(r#"{"passed": false, "summary": "Fail 1", "gap_analysis": "Gap 1"}"#),
+        // Iter 2
+        text_response("Plan 2"),
+        text_response("Attempt 2 done"),
+        text_response(r#"{"passed": false, "summary": "Fail 2", "gap_analysis": "Gap 2"}"#),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm = sm.with_scan_interval(Duration::from_millis(30));
+    let bg = tokio::spawn(sm.run_loop());
+
+    wait_for_column(&store, &ticket.id, Column::Blocked, Duration::from_secs(5)).await;
+    handle.shutdown();
+    let _ = bg.await;
+
+    let t = store.get_ticket(&ticket.id).unwrap();
+    assert!(t
+        .blocked_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Max iterations"));
+    assert_eq!(t.latest_gap_analysis.as_deref(), Some("Gap 2"));
+}
+
+#[tokio::test]
+async fn scrum_master_recovers_orphan_in_progress_ticket() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Orphaned task".into(),
+            description: "Simulate restart while in progress".into(),
+            acceptance_criteria: "Passes".into(),
+            workspace_dir: ws,
+        })
+        .unwrap();
+
+    // Move directly to InProgress with no running worker (simulating crash/restart orphan)
+    store
+        .move_ticket_manual(&ticket.id, Column::InProgress)
+        .unwrap();
+
+    let llm = ScriptedLlm::new(vec![
+        text_response("Recovered plan"),
+        text_response("Executed cleanly"),
+        text_response(r#"{"passed": true, "summary": "Recovered ok", "gap_analysis": ""}"#),
+        text_response(r#"{"passed": true, "summary": "Review ok", "gap_analysis": ""}"#),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm = sm.with_scan_interval(Duration::from_millis(30));
+    let bg = tokio::spawn(sm.run_loop());
+
+    wait_for_column(
+        &store,
+        &ticket.id,
+        Column::HumanReview,
+        Duration::from_secs(5),
+    )
+    .await;
+    handle.shutdown();
+    let _ = bg.await;
+
+    let t = store.get_ticket(&ticket.id).unwrap();
+    assert!(t
+        .trace
+        .iter()
+        .any(|e| e.detail.contains("Orphaned ticket detected")));
+}
+
+#[tokio::test]
+async fn scrum_master_stall_watchdog_moves_hung_agent_to_blocked() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.stall_timeout_secs = 1;
+    store.update_config(cfg).unwrap();
+
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Hung agent task".into(),
+            description: "LLM never responds".into(),
+            acceptance_criteria: "Should stall".into(),
+            workspace_dir: ws,
+        })
+        .unwrap();
+
+    // LLM sleeps for 30s -> exceeds 1s stall timeout
+    let llm = ScriptedLlm::with_delay(vec![text_response("too late")], Duration::from_secs(30));
+
+    let (mut sm, _handle) = ScrumMaster::new(store.clone(), llm);
+    // Tick 1: dispatches ticket to InProgress
+    sm.tick().await;
+    assert_eq!(
+        store.get_ticket(&ticket.id).unwrap().column,
+        Column::InProgress
+    );
+
+    // Force heartbeat 10s into the past so watchdog fires immediately on next tick
+    store.force_heartbeat_ms(&ticket.id, 1);
+    sm.tick().await;
+
+    let t = store.get_ticket(&ticket.id).unwrap();
+    assert_eq!(t.column, Column::Blocked);
+    assert!(t
+        .blocked_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("stalled"));
+}
+
+#[tokio::test]
+async fn independent_review_fail_returns_to_todo_and_human_comment_guides_rework() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Write greeting".into(),
+            description: "Write hello".into(),
+            acceptance_criteria: "Greeting includes world".into(),
+            workspace_dir: ws,
+        })
+        .unwrap();
+
+    let llm = ScriptedLlm::new(vec![
+        // Run 1: Execution passes self-review -> AgentReview
+        text_response("Plan 1"),
+        text_response("Exec 1"),
+        text_response(r#"{"passed": true, "summary": "Self pass 1", "gap_analysis": ""}"#),
+        // Review 1: Independent review FAILS -> returns to ToDo with gap analysis
+        text_response(
+            r#"{"passed": false, "summary": "Missing punctuation", "gap_analysis": "Add exclamation mark"}"#,
+        ),
+        // Run 2: Re-executes after review rejection -> AgentReview
+        text_response("Plan 2 addressing exclamation mark"),
+        text_response("Exec 2"),
+        text_response(r#"{"passed": true, "summary": "Self pass 2", "gap_analysis": ""}"#),
+        // Review 2: Independent review PASSES -> HumanReview
+        text_response(r#"{"passed": true, "summary": "All good", "gap_analysis": ""}"#),
+        // Run 3 (after human comment & move to To-Do):
+        text_response("Plan 3 addressing human comment"),
+        text_response("Exec 3"),
+        text_response(r#"{"passed": true, "summary": "Self pass 3", "gap_analysis": ""}"#),
+        // Review 3: PASS -> HumanReview
+        text_response(
+            r#"{"passed": true, "summary": "Human feedback verified", "gap_analysis": ""}"#,
+        ),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm.clone());
+    let sm = sm.with_scan_interval(Duration::from_millis(30));
+    let bg = tokio::spawn(sm.run_loop());
+
+    // Wait until it reaches HumanReview after review-1 fail + run-2 pass
+    wait_for_column(
+        &store,
+        &ticket.id,
+        Column::HumanReview,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mid = store.get_ticket(&ticket.id).unwrap();
+    assert!(mid
+        .comments
+        .iter()
+        .any(|c| c.author == "review-agent" && c.body.contains("Add exclamation mark")));
+
+    // User adds human review comment and drags back to To-Do
+    store
+        .add_comment(&ticket.id, "human", "Please also add footer line")
+        .unwrap();
+    store.move_ticket_manual(&ticket.id, Column::ToDo).unwrap();
+    handle.wake();
+
+    wait_for_column(
+        &store,
+        &ticket.id,
+        Column::HumanReview,
+        Duration::from_secs(5),
+    )
+    .await;
+    handle.shutdown();
+    let _ = bg.await;
+
+    let prompts = llm.recorded_prompts();
+    assert!(
+        prompts.iter().any(|p| p.contains("Add exclamation mark")),
+        "expected execution prompt after review failure to include review gap analysis"
+    );
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("Please also add footer line")),
+        "expected execution prompt after human review rework to include human comment"
+    );
+}
+
+#[tokio::test]
+async fn concurrency_cap_and_manual_drag_cancellation() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.max_concurrent_agents = 2;
+    store.update_config(cfg).unwrap();
+
+    let t1 = store
+        .create_ticket(NewTicketInput {
+            objective: "Task 1".into(),
+            description: "".into(),
+            acceptance_criteria: "Done".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+    let t2 = store
+        .create_ticket(NewTicketInput {
+            objective: "Task 2".into(),
+            description: "".into(),
+            acceptance_criteria: "Done".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+    let t3 = store
+        .create_ticket(NewTicketInput {
+            objective: "Task 3".into(),
+            description: "".into(),
+            acceptance_criteria: "Done".into(),
+            workspace_dir: ws,
+        })
+        .unwrap();
+
+    let llm = ScriptedLlm::with_delay(vec![], Duration::from_secs(10));
+    let (mut sm, handle) = ScrumMaster::new(store.clone(), llm);
+    sm.tick().await;
+
+    assert_eq!(store.get_ticket(&t1.id).unwrap().column, Column::InProgress);
+    assert_eq!(store.get_ticket(&t2.id).unwrap().column, Column::InProgress);
+    assert_eq!(store.get_ticket(&t3.id).unwrap().column, Column::ToDo);
+    assert_eq!(handle.active_count(), 2);
+
+    // User drags t1 to Done -> cancels t1's worker and frees a slot for t3
+    store.move_ticket_manual(&t1.id, Column::Done).unwrap();
+    handle.cancel_ticket(&t1.id);
+    sm.tick().await;
+
+    assert_eq!(store.get_ticket(&t1.id).unwrap().column, Column::Done);
+    assert_eq!(store.get_ticket(&t3.id).unwrap().column, Column::InProgress);
+}

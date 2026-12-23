@@ -1,0 +1,293 @@
+use crate::agent::{run_execution_agent, run_review_agent, LlmClient};
+use crate::model::{now_ms, BoardStore, Column};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerRole {
+    Execution,
+    Review,
+}
+
+struct ActiveWorker {
+    run_id: String,
+    role: WorkerRole,
+    handle: JoinHandle<()>,
+}
+
+#[derive(Clone)]
+pub struct ScrumMasterHandle {
+    wake: Arc<Notify>,
+    cancel_tx: mpsc::UnboundedSender<String>,
+    shutdown: Arc<AtomicBool>,
+    active_workers: Arc<AtomicUsize>,
+}
+
+impl ScrumMasterHandle {
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    pub fn cancel_ticket(&self, ticket_id: &str) {
+        let _ = self.cancel_tx.send(ticket_id.to_string());
+        self.wake.notify_one();
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_workers.load(Ordering::Acquire)
+    }
+}
+
+pub struct ScrumMaster {
+    store: BoardStore,
+    client: Arc<dyn LlmClient>,
+    workers: HashMap<String, ActiveWorker>,
+    wake: Arc<Notify>,
+    cancel_rx: mpsc::UnboundedReceiver<String>,
+    shutdown: Arc<AtomicBool>,
+    active_workers: Arc<AtomicUsize>,
+    override_interval: Option<Duration>,
+}
+
+impl ScrumMaster {
+    pub fn new(store: BoardStore, client: Arc<dyn LlmClient>) -> (Self, ScrumMasterHandle) {
+        let wake = Arc::new(Notify::new());
+        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let handle = ScrumMasterHandle {
+            wake: wake.clone(),
+            cancel_tx,
+            shutdown: shutdown.clone(),
+            active_workers: active_workers.clone(),
+        };
+        let sm = Self {
+            store,
+            client,
+            workers: HashMap::new(),
+            wake,
+            cancel_rx,
+            shutdown,
+            active_workers,
+            override_interval: None,
+        };
+        (sm, handle)
+    }
+
+    pub fn with_scan_interval(mut self, interval: Duration) -> Self {
+        self.override_interval = Some(interval);
+        self
+    }
+
+    pub async fn run_loop(mut self) {
+        // Immediate initial scan to recover orphans or pick up queued work.
+        self.tick().await;
+
+        while !self.shutdown.load(Ordering::Acquire) {
+            let interval = self
+                .override_interval
+                .unwrap_or_else(|| Duration::from_secs(self.store.config().scan_interval_secs));
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = self.wake.notified() => {}
+            }
+            if self.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            self.tick().await;
+        }
+
+        for (_, worker) in self.workers.drain() {
+            worker.handle.abort();
+        }
+        self.active_workers.store(0, Ordering::Release);
+    }
+
+    /// Executes one full Scrum Master reconciliation scan across all columns.
+    pub async fn tick(&mut self) {
+        // 1. Drain explicit cancellations (e.g. user dragged an active ticket away).
+        while let Ok(ticket_id) = self.cancel_rx.try_recv() {
+            if let Some(worker) = self.workers.remove(&ticket_id) {
+                worker.handle.abort();
+            }
+        }
+
+        // 2. Prune finished worker handles.
+        self.workers.retain(|_, w| !w.handle.is_finished());
+
+        let snap = self.store.snapshot();
+        let cfg = snap.config;
+        let now = now_ms();
+        let stall_ms = cfg.stall_timeout_secs.saturating_mul(1_000);
+
+        // 3. Reconcile active workers against current board state (abort stale/mismatched runs).
+        let ticket_map: HashMap<&str, &crate::model::Ticket> =
+            snap.tickets.iter().map(|t| (t.id.as_str(), t)).collect();
+
+        let mut stale_ids = Vec::new();
+        for (tid, worker) in &self.workers {
+            let still_valid = ticket_map.get(tid.as_str()).is_some_and(|t| {
+                let expected_col = match worker.role {
+                    WorkerRole::Execution => Column::InProgress,
+                    WorkerRole::Review => Column::AgentReview,
+                };
+                t.column == expected_col
+                    && t.active_run_id.as_deref() == Some(worker.run_id.as_str())
+            });
+            if !still_valid {
+                stale_ids.push(tid.clone());
+            }
+        }
+        for tid in stale_ids {
+            if let Some(worker) = self.workers.remove(&tid) {
+                worker.handle.abort();
+            }
+        }
+
+        // 4. Stall watchdog for InProgress and AgentReview tickets.
+        for ticket in &snap.tickets {
+            if matches!(ticket.column, Column::InProgress | Column::AgentReview) {
+                if let Some(hb) = ticket.last_heartbeat_ms {
+                    if self.workers.contains_key(&ticket.id) && now.saturating_sub(hb) > stall_ms {
+                        if let Some(worker) = self.workers.remove(&ticket.id) {
+                            worker.handle.abort();
+                        }
+                        let _ = self.store.mark_stalled(&ticket.id, cfg.stall_timeout_secs);
+                    }
+                }
+            }
+        }
+
+        // Refresh snapshot after stall handling.
+        let snap = self.store.snapshot();
+
+        let mut active_exec = self
+            .workers
+            .values()
+            .filter(|w| w.role == WorkerRole::Execution)
+            .count();
+
+        // 5. Orphan detection & recovery in InProgress.
+        for ticket in &snap.tickets {
+            if ticket.column == Column::InProgress && !self.workers.contains_key(&ticket.id) {
+                if active_exec >= cfg.max_concurrent_agents {
+                    break;
+                }
+                let run_id = new_run_id();
+                if self
+                    .store
+                    .start_agent_run(
+                        &ticket.id,
+                        Column::InProgress,
+                        Column::InProgress,
+                        &run_id,
+                        "Orphaned ticket detected without active agent; re-creating execution agent.",
+                    )
+                    .unwrap_or(false)
+                {
+                    let handle = tokio::spawn(run_execution_agent(
+                        self.store.clone(),
+                        self.client.clone(),
+                        ticket.id.clone(),
+                        run_id.clone(),
+                    ));
+                    self.workers.insert(
+                        ticket.id.clone(),
+                        ActiveWorker {
+                            run_id,
+                            role: WorkerRole::Execution,
+                            handle,
+                        },
+                    );
+                    active_exec += 1;
+                }
+            }
+        }
+
+        // 6. AgentReview dispatch & orphan recovery.
+        for ticket in &snap.tickets {
+            if ticket.column == Column::AgentReview && !self.workers.contains_key(&ticket.id) {
+                let run_id = new_run_id();
+                if self
+                    .store
+                    .start_agent_run(
+                        &ticket.id,
+                        Column::AgentReview,
+                        Column::AgentReview,
+                        &run_id,
+                        "Scrum Master dispatched independent review agent.",
+                    )
+                    .unwrap_or(false)
+                {
+                    let handle = tokio::spawn(run_review_agent(
+                        self.store.clone(),
+                        self.client.clone(),
+                        ticket.id.clone(),
+                        run_id.clone(),
+                    ));
+                    self.workers.insert(
+                        ticket.id.clone(),
+                        ActiveWorker {
+                            run_id,
+                            role: WorkerRole::Review,
+                            handle,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 7. To-Do dispatch (respecting max_concurrent_agents).
+        for ticket in &snap.tickets {
+            if active_exec >= cfg.max_concurrent_agents {
+                break;
+            }
+            if ticket.column == Column::ToDo && !self.workers.contains_key(&ticket.id) {
+                let run_id = new_run_id();
+                if self
+                    .store
+                    .start_agent_run(
+                        &ticket.id,
+                        Column::ToDo,
+                        Column::InProgress,
+                        &run_id,
+                        "Scrum Master started execution agent for To-Do ticket.",
+                    )
+                    .unwrap_or(false)
+                {
+                    let handle = tokio::spawn(run_execution_agent(
+                        self.store.clone(),
+                        self.client.clone(),
+                        ticket.id.clone(),
+                        run_id.clone(),
+                    ));
+                    self.workers.insert(
+                        ticket.id.clone(),
+                        ActiveWorker {
+                            run_id,
+                            role: WorkerRole::Execution,
+                            handle,
+                        },
+                    );
+                    active_exec += 1;
+                }
+            }
+        }
+
+        self.active_workers
+            .store(self.workers.len(), Ordering::Release);
+    }
+}
+
+fn new_run_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
