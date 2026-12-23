@@ -98,7 +98,12 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        self.content = text.into();
+        let raw = text.into();
+        self.content = if self.multiline {
+            raw.replace("\r\n", "\n")
+        } else {
+            raw.replace(['\r', '\n'], " ")
+        };
         let len = self.content.len();
         self.selected_range = len..len;
         self.selection_reversed = false;
@@ -526,6 +531,18 @@ impl Focusable for TextInput {
     }
 }
 
+fn placeholder_lines(placeholder: &str, multiline: bool) -> Vec<String> {
+    let normalized = placeholder.replace("\r\n", "\n");
+    if multiline {
+        normalized
+            .split('\n')
+            .map(|line| line.replace('\r', ""))
+            .collect()
+    } else {
+        vec![normalized.replace(['\r', '\n'], " ")]
+    }
+}
+
 struct MultiLineTextElement {
     input: Entity<TextInput>,
 }
@@ -558,7 +575,13 @@ impl Element for MultiLineTextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let input = self.input.read(cx);
         let line_count = if input.multiline {
-            input.content.split('\n').count().max(input.min_lines)
+            if input.content.is_empty() {
+                placeholder_lines(&input.placeholder, true)
+                    .len()
+                    .max(input.min_lines)
+            } else {
+                input.content.split('\n').count().max(input.min_lines)
+            }
         } else {
             1
         };
@@ -590,21 +613,28 @@ impl Element for MultiLineTextElement {
         let mut cursor = None;
 
         if input.content.is_empty() {
-            let ph: SharedString = input.placeholder.clone();
-            let run = TextRun {
-                len: ph.len(),
-                font: style.font(),
-                color: rgba(0x94a3b888).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window.text_system().shape_line(ph, font_size, &[run], None);
-            lines.push(LineLayout {
-                start: 0,
-                end: 0,
-                shaped,
-            });
+            for line in placeholder_lines(&input.placeholder, input.multiline) {
+                let runs = if line.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TextRun {
+                        len: line.len(),
+                        font: style.font(),
+                        color: rgba(0x94a3b888).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }]
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(line.into(), font_size, &runs, None);
+                lines.push(LineLayout {
+                    start: 0,
+                    end: 0,
+                    shaped,
+                });
+            }
             cursor = Some(fill(
                 Bounds::new(
                     point(bounds.left(), bounds.top()),
@@ -793,5 +823,46 @@ impl Render for TextInput {
             .line_height(px(20.0))
             .overflow_hidden()
             .child(MultiLineTextElement { input: cx.entity() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placeholder_lines;
+
+    #[test]
+    fn multiline_placeholder_splits_without_newlines() {
+        let lines = placeholder_lines("- File X exists\n- Script exits 0 and passes tests", true);
+        assert_eq!(
+            lines,
+            vec!["- File X exists", "- Script exits 0 and passes tests"]
+        );
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains('\n') && !line.contains('\r')));
+    }
+
+    #[test]
+    fn multiline_placeholder_normalizes_crlf() {
+        let lines = placeholder_lines("line 1\r\nline 2\r\n", true);
+        assert_eq!(lines, vec!["line 1", "line 2", ""]);
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains('\n') && !line.contains('\r')));
+    }
+
+    #[test]
+    fn single_line_placeholder_collapses_newlines() {
+        let lines = placeholder_lines("first line\nsecond line\r\nthird", false);
+        assert_eq!(lines, vec!["first line second line third"]);
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains('\n') && !line.contains('\r')));
+    }
+
+    #[test]
+    fn empty_placeholder_produces_single_empty_line() {
+        assert_eq!(placeholder_lines("", true), vec![""]);
+        assert_eq!(placeholder_lines("", false), vec![""]);
     }
 }
