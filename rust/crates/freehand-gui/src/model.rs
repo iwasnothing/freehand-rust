@@ -19,7 +19,7 @@ pub const DEFAULT_MAX_REVIEW_REJECTIONS: u32 = 3;
 pub enum GuiError {
     #[error("io error: {0}")]
     Io(String),
-    #[error("invalid state: {0}")]
+    #[error("{0}")]
     Invalid(String),
 }
 
@@ -248,6 +248,7 @@ pub struct BoardSnapshot {
     pub revision: u64,
     pub tickets: Vec<Ticket>,
     pub config: KanbanConfig,
+    pub load_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +274,7 @@ struct StoreInner {
     kanban_dir: PathBuf,
     state: Mutex<BoardState>,
     config: Mutex<KanbanConfig>,
+    load_warnings: Mutex<Vec<String>>,
     revision: AtomicU64,
 }
 
@@ -286,11 +288,26 @@ impl BoardStore {
         let kanban_dir = home.join("kanban");
         std::fs::create_dir_all(&kanban_dir).map_err(|e| GuiError::Io(e.to_string()))?;
 
+        let mut load_warnings = Vec::new();
+
         let board_path = kanban_dir.join("board.json");
         let state = if board_path.exists() {
             let raw =
                 std::fs::read_to_string(&board_path).map_err(|e| GuiError::Io(e.to_string()))?;
-            serde_json::from_str::<BoardState>(&raw).unwrap_or_default()
+            match serde_json::from_str::<BoardState>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let backup = backup_corrupt_file(&board_path)?;
+                    let backup_name = backup
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| backup.display().to_string());
+                    load_warnings.push(format!(
+                        "Corrupt board.json could not be parsed ({err}); backed up to {backup_name} and started with an empty board."
+                    ));
+                    BoardState::default()
+                }
+            }
         } else {
             BoardState::default()
         };
@@ -299,7 +316,20 @@ impl BoardStore {
         let config = if cfg_path.exists() {
             let raw =
                 std::fs::read_to_string(&cfg_path).map_err(|e| GuiError::Io(e.to_string()))?;
-            serde_json::from_str::<KanbanConfig>(&raw).unwrap_or_default()
+            match serde_json::from_str::<KanbanConfig>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let backup = backup_corrupt_file(&cfg_path)?;
+                    let backup_name = backup
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| backup.display().to_string());
+                    load_warnings.push(format!(
+                        "Corrupt config.json could not be parsed ({err}); backed up to {backup_name} and restored defaults."
+                    ));
+                    seed_config_from_user_home(home)
+                }
+            }
         } else {
             seed_config_from_user_home(home)
         };
@@ -310,6 +340,7 @@ impl BoardStore {
                 kanban_dir,
                 state: Mutex::new(state),
                 config: Mutex::new(config),
+                load_warnings: Mutex::new(load_warnings),
                 revision: AtomicU64::new(1),
             }),
         };
@@ -351,11 +382,22 @@ impl BoardStore {
     pub fn snapshot(&self) -> BoardSnapshot {
         let tickets = self.inner.state.lock().unwrap().tickets.clone();
         let config = self.inner.config.lock().unwrap().clone();
+        let load_warnings = self.inner.load_warnings.lock().unwrap().clone();
         BoardSnapshot {
             revision: self.revision(),
             tickets,
             config,
+            load_warnings,
         }
+    }
+
+    pub fn load_warnings(&self) -> Vec<String> {
+        self.inner.load_warnings.lock().unwrap().clone()
+    }
+
+    pub fn dismiss_load_warnings(&self) {
+        self.inner.load_warnings.lock().unwrap().clear();
+        self.bump();
     }
 
     pub fn config(&self) -> KanbanConfig {
@@ -493,8 +535,10 @@ impl BoardStore {
         ticket.updated_at_ms = ts;
         ticket.active_run_id = None;
         ticket.last_heartbeat_ms = None;
-        if target == Column::ToDo {
+        if target != Column::Blocked {
             ticket.blocked_reason = None;
+        }
+        if target == Column::ToDo {
             ticket.review_rejections = 0;
         }
         ticket.trace.push(TraceEntry {
@@ -787,6 +831,16 @@ fn seed_config_from_user_home(home: &Path) -> KanbanConfig {
         }
     }
     cfg
+}
+
+fn backup_corrupt_file(path: &Path) -> Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let backup = path.with_file_name(format!("{file_name}.corrupt.{}.bak", now_ms()));
+    std::fs::copy(path, &backup).map_err(|e| GuiError::Io(e.to_string()))?;
+    Ok(backup)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

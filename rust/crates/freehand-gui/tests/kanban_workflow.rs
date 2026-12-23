@@ -563,3 +563,109 @@ async fn concurrency_cap_and_manual_drag_cancellation() {
     assert_eq!(store.get_ticket(&t1.id).unwrap().column, Column::Done);
     assert_eq!(store.get_ticket(&t3.id).unwrap().column, Column::InProgress);
 }
+
+#[test]
+fn manual_move_out_of_blocked_clears_blocked_reason() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Blocked task".into(),
+            description: String::new(),
+            acceptance_criteria: "Done".into(),
+            workspace_dir: ws,
+        })
+        .unwrap();
+
+    store.mark_stalled(&ticket.id, 120).unwrap();
+    let blocked = store.get_ticket(&ticket.id).unwrap();
+    assert_eq!(blocked.column, Column::Blocked);
+    assert!(blocked.blocked_reason.is_some());
+
+    store.move_ticket_manual(&ticket.id, Column::Done).unwrap();
+    let done = store.get_ticket(&ticket.id).unwrap();
+    assert_eq!(done.column, Column::Done);
+    assert_eq!(done.blocked_reason, None);
+}
+
+#[test]
+fn corrupt_board_and_config_are_backed_up_with_load_warnings() {
+    let tmp = tempdir().unwrap();
+    let kanban_dir = tmp.path().join("kanban");
+    std::fs::create_dir_all(&kanban_dir).unwrap();
+
+    let corrupt_board = r#"{"next_seq": 1, "tickets": [{"column": "not-a-valid-column"}]}"#;
+    let corrupt_cfg = r#"{"stall_timeout_secs": "not-a-number"}"#;
+    std::fs::write(kanban_dir.join("board.json"), corrupt_board).unwrap();
+    std::fs::write(kanban_dir.join("config.json"), corrupt_cfg).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let warnings = store.load_warnings();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings.iter().any(|w| w.contains("board.json")));
+    assert!(warnings.iter().any(|w| w.contains("config.json")));
+
+    let entries: Vec<_> = std::fs::read_dir(&kanban_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    let board_backup = entries
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("board.json.corrupt.") && n.ends_with(".bak"))
+        })
+        .expect("expected corrupt board.json backup file");
+    let cfg_backup = entries
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("config.json.corrupt.") && n.ends_with(".bak"))
+        })
+        .expect("expected corrupt config.json backup file");
+    assert_eq!(
+        std::fs::read_to_string(board_backup).unwrap(),
+        corrupt_board
+    );
+    assert_eq!(std::fs::read_to_string(cfg_backup).unwrap(), corrupt_cfg);
+
+    store.dismiss_load_warnings();
+    assert!(store.load_warnings().is_empty());
+    assert!(store.snapshot().load_warnings.is_empty());
+}
+
+#[test]
+fn validation_errors_omit_internal_invalid_state_prefix() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Valid".into(),
+            description: String::new(),
+            acceptance_criteria: "Valid".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+
+    let err = store.add_comment(&ticket.id, "human", "   ").unwrap_err();
+    assert_eq!(err.to_string(), "Comment cannot be empty");
+
+    let err = store
+        .create_ticket(NewTicketInput {
+            objective: "  ".into(),
+            description: String::new(),
+            acceptance_criteria: "Valid".into(),
+            workspace_dir: ws,
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Objective is required");
+}

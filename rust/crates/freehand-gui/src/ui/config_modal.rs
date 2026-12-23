@@ -77,14 +77,25 @@ pub fn render_config_modal(
         .id("config-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(rgba(0x020617cc))
         .flex()
         .items_center()
         .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_config_modal(cx);
+            }),
+        )
         .child(
             div()
                 .id("config-dialog")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .w(px(580.0))
+                .max_w_full()
                 .bg(rgb(0x1e293b))
                 .border_1()
                 .border_color(rgb(0x334155))
@@ -119,7 +130,10 @@ pub fn render_config_modal(
                                 .child("✕")
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.close_config_modal(cx)),
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_config_modal(cx);
+                                    }),
                                 ),
                         ),
                 )
@@ -159,6 +173,7 @@ pub fn render_config_modal(
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.set_config_provider(p_str.clone(), cx);
                                         }),
                                     )
@@ -227,7 +242,10 @@ pub fn render_config_modal(
                                 .child("Cancel")
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.close_config_modal(cx)),
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_config_modal(cx);
+                                    }),
                                 ),
                         )
                         .child(
@@ -245,7 +263,10 @@ pub fn render_config_modal(
                                 .child("Save Configuration")
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.submit_config(cx)),
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.submit_config(cx);
+                                    }),
                                 ),
                         ),
                 ),

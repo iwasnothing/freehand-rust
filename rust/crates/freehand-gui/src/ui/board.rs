@@ -4,11 +4,17 @@ use crate::ui::config_modal::{render_config_modal, ConfigModalState};
 use crate::ui::detail_panel::{render_detail_panel, DetailPanelState};
 use crate::ui::ticket_modal::{render_create_ticket_modal, CreateTicketModalState};
 use gpui::{
-    div, prelude::*, px, rgb, rgba, size, AsyncApp, Context, Half, MouseButton, Pixels, Point,
-    Render, WeakEntity, Window,
+    actions, div, prelude::*, px, rgb, rgba, size, App, AsyncApp, Context, FocusHandle, Focusable,
+    Half, KeyBinding, MouseButton, Pixels, Point, Render, WeakEntity, Window,
 };
 use std::path::PathBuf;
 use std::time::Duration;
+
+actions!(kanban_board, [CloseOverlay]);
+
+pub fn bind_board_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", CloseOverlay, None)]);
+}
 
 #[derive(Clone)]
 pub struct TicketDrag {
@@ -63,6 +69,7 @@ impl Render for TicketDrag {
 }
 
 pub struct KanbanApp {
+    focus_handle: FocusHandle,
     store: BoardStore,
     scrum: ScrumMasterHandle,
     default_workspace: PathBuf,
@@ -70,6 +77,12 @@ pub struct KanbanApp {
     create_modal: Option<CreateTicketModalState>,
     config_modal: Option<ConfigModalState>,
     detail_panel: Option<DetailPanelState>,
+}
+
+impl Focusable for KanbanApp {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl KanbanApp {
@@ -107,6 +120,7 @@ impl KanbanApp {
         .detach();
 
         Self {
+            focus_handle: cx.focus_handle(),
             store,
             scrum,
             default_workspace,
@@ -122,16 +136,32 @@ impl KanbanApp {
         cx.notify();
     }
 
-    pub fn open_create_modal(&mut self, cx: &mut Context<Self>) {
+    pub fn open_create_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config_modal = None;
         self.detail_panel = None;
         self.create_modal = Some(CreateTicketModalState::new(&self.default_workspace, cx));
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
     pub fn close_create_modal(&mut self, cx: &mut Context<Self>) {
         self.create_modal = None;
         cx.notify();
+    }
+
+    pub fn close_active_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.create_modal.is_some() || self.config_modal.is_some() || self.detail_panel.is_some()
+        {
+            self.create_modal = None;
+            self.config_modal = None;
+            self.detail_panel = None;
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_load_warnings(&mut self, cx: &mut Context<Self>) {
+        self.store.dismiss_load_warnings();
+        self.refresh(cx);
     }
 
     pub fn set_create_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -189,11 +219,12 @@ impl KanbanApp {
         }
     }
 
-    pub fn open_config_modal(&mut self, cx: &mut Context<Self>) {
+    pub fn open_config_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.create_modal = None;
         self.detail_panel = None;
         let cfg = self.store.config();
         self.config_modal = Some(ConfigModalState::from_config(&cfg, cx));
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -267,10 +298,16 @@ impl KanbanApp {
         }
     }
 
-    pub fn open_detail_panel(&mut self, ticket_id: String, cx: &mut Context<Self>) {
+    pub fn open_detail_panel(
+        &mut self,
+        ticket_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.create_modal = None;
         self.config_modal = None;
         self.detail_panel = Some(DetailPanelState::new(ticket_id, cx));
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -363,12 +400,9 @@ impl KanbanApp {
             .on_drag(drag_payload, |info: &TicketDrag, pos, _, cx| {
                 cx.new(|_| info.with_position(pos))
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.open_detail_panel(tid_click.clone(), cx);
-                }),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_detail_panel(tid_click.clone(), window, cx);
+            }))
             // Top row: ID + live indicator
             .child(
                 div()
@@ -460,6 +494,11 @@ impl Render for KanbanApp {
         div()
             .relative()
             .size_full()
+            .key_context("KanbanBoard")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
+                this.close_active_overlay(cx);
+            }))
             .bg(rgb(0x020617))
             .text_color(rgb(0xf8fafc))
             .flex()
@@ -540,16 +579,64 @@ impl Render for KanbanApp {
                                     .child("⚙ Config")
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.open_config_modal(cx)),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_config_modal(window, cx)
+                                        }),
                                     ),
                             ),
                     ),
             )
+            // Load Warning Banner (e.g. corrupt board.json / config.json backed up)
+            .when(!self.snapshot.load_warnings.is_empty(), |this| {
+                let warnings = self.snapshot.load_warnings.clone();
+                this.child(
+                    div()
+                        .px_5()
+                        .py_2()
+                        .bg(rgba(0xf59e0b22))
+                        .border_b_1()
+                        .border_color(rgb(0xf59e0b))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().flex_1().flex().flex_col().gap_1().children(
+                            warnings.into_iter().map(|msg| {
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xfef3c7))
+                                    .child(format!("⚠ {msg}"))
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id("dismiss-load-warnings-btn")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .text_xs()
+                                .text_color(rgb(0xfde68a))
+                                .hover(|s| s.bg(rgba(0xf59e0b33)))
+                                .cursor_pointer()
+                                .child("✕")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_load_warnings(cx);
+                                    }),
+                                ),
+                        ),
+                )
+            })
             // 6-Column Kanban Grid
             .child(
                 div()
+                    .id("kanban-columns-scroll")
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .overflow_x_scroll()
                     .p_4()
                     .flex()
                     .flex_row()
@@ -669,7 +756,7 @@ impl Render for KanbanApp {
                     .child("+")
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.open_create_modal(cx)),
+                        cx.listener(|this, _, window, cx| this.open_create_modal(window, cx)),
                     ),
             )
             // Overlays / Modals

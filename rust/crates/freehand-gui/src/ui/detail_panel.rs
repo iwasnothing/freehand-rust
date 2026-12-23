@@ -47,13 +47,24 @@ pub fn render_detail_panel(
         .id("detail-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(rgba(0x020617bb))
         .flex()
         .justify_end()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|app, _, _, cx| {
+                cx.stop_propagation();
+                app.close_detail_panel(cx);
+            }),
+        )
         .child(
             div()
                 .id("detail-drawer")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .w(px(760.0))
+                .max_w_full()
                 .h_full()
                 .bg(rgb(0x0f172a))
                 .border_l_1()
@@ -166,7 +177,10 @@ pub fn render_detail_panel(
                                         .child("✕")
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|app, _, _, cx| app.close_detail_panel(cx)),
+                                            cx.listener(|app, _, _, cx| {
+                                                cx.stop_propagation();
+                                                app.close_detail_panel(cx);
+                                            }),
                                         ),
                                 ),
                         ),
@@ -434,5 +448,8 @@ fn action_btn(
         .text_color(rgb(0xffffff))
         .cursor_pointer()
         .child(label)
-        .on_mouse_down(MouseButton::Left, on_click)
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
 }

@@ -60,14 +60,25 @@ pub fn render_create_ticket_modal(
         .id("create-ticket-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(rgba(0x020617cc))
         .flex()
         .items_center()
         .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_create_modal(cx);
+            }),
+        )
         .child(
             div()
                 .id("create-ticket-dialog")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .w(px(640.0))
+                .max_w_full()
                 .max_h(px(760.0))
                 .bg(rgb(0x1e293b))
                 .border_1()
@@ -104,6 +115,7 @@ pub fn render_create_ticket_modal(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.close_create_modal(cx);
                                     }),
                                 ),
@@ -147,6 +159,7 @@ pub fn render_create_ticket_modal(
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|_this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 let rx = cx.prompt_for_paths(PathPromptOptions {
                                                     files: false,
                                                     directories: true,
@@ -205,6 +218,7 @@ pub fn render_create_ticket_modal(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.close_create_modal(cx);
                                     }),
                                 ),
@@ -225,6 +239,7 @@ pub fn render_create_ticket_modal(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.submit_create_ticket(cx);
                                     }),
                                 ),
