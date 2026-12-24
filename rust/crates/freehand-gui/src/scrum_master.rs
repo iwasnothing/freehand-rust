@@ -1,5 +1,5 @@
-use crate::agent::{run_execution_agent, run_review_agent, LlmClient};
-use crate::model::{now_ms, BoardStore, Column};
+use crate::agent::{run_chat_turn, run_execution_agent, run_review_agent, LlmClient};
+use crate::model::{now_ms, BoardStore, ChatRole, Column};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -23,6 +23,7 @@ struct ActiveWorker {
 pub struct ScrumMasterHandle {
     wake: Arc<Notify>,
     cancel_tx: mpsc::UnboundedSender<String>,
+    chat_tx: mpsc::UnboundedSender<(String, String)>,
     shutdown: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
 }
@@ -34,6 +35,11 @@ impl ScrumMasterHandle {
 
     pub fn cancel_ticket(&self, ticket_id: &str) {
         let _ = self.cancel_tx.send(ticket_id.to_string());
+        self.wake.notify_one();
+    }
+
+    pub fn send_chat(&self, ticket_id: &str, message: String) {
+        let _ = self.chat_tx.send((ticket_id.to_string(), message));
         self.wake.notify_one();
     }
 
@@ -51,8 +57,10 @@ pub struct ScrumMaster {
     store: BoardStore,
     client: Arc<dyn LlmClient>,
     workers: HashMap<String, ActiveWorker>,
+    chat_workers: HashMap<String, JoinHandle<()>>,
     wake: Arc<Notify>,
     cancel_rx: mpsc::UnboundedReceiver<String>,
+    chat_rx: mpsc::UnboundedReceiver<(String, String)>,
     shutdown: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
     override_interval: Option<Duration>,
@@ -62,11 +70,13 @@ impl ScrumMaster {
     pub fn new(store: BoardStore, client: Arc<dyn LlmClient>) -> (Self, ScrumMasterHandle) {
         let wake = Arc::new(Notify::new());
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        let (chat_tx, chat_rx) = mpsc::unbounded_channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let handle = ScrumMasterHandle {
             wake: wake.clone(),
             cancel_tx,
+            chat_tx,
             shutdown: shutdown.clone(),
             active_workers: active_workers.clone(),
         };
@@ -74,8 +84,10 @@ impl ScrumMaster {
             store,
             client,
             workers: HashMap::new(),
+            chat_workers: HashMap::new(),
             wake,
             cancel_rx,
+            chat_rx,
             shutdown,
             active_workers,
             override_interval: None,
@@ -109,15 +121,47 @@ impl ScrumMaster {
         for (_, worker) in self.workers.drain() {
             worker.handle.abort();
         }
+        for (_, handle) in self.chat_workers.drain() {
+            handle.abort();
+        }
         self.active_workers.store(0, Ordering::Release);
     }
 
     /// Executes one full Scrum Master reconciliation scan across all columns.
     pub async fn tick(&mut self) {
-        // 1. Drain explicit cancellations (e.g. user dragged an active ticket away).
+        // 1. Drain explicit cancellations (e.g. user dragged an active ticket away or deleted it).
         while let Ok(ticket_id) = self.cancel_rx.try_recv() {
             if let Some(worker) = self.workers.remove(&ticket_id) {
                 worker.handle.abort();
+            }
+            if self.store.get_ticket(&ticket_id).is_none() {
+                if let Some(chat_handle) = self.chat_workers.remove(&ticket_id) {
+                    chat_handle.abort();
+                }
+                self.store.set_chat_busy(&ticket_id, false);
+            }
+        }
+
+        // 1b. Prune finished chat workers and dispatch pending ticket chat turns.
+        self.chat_workers.retain(|_, h| !h.is_finished());
+        while let Ok((ticket_id, message)) = self.chat_rx.try_recv() {
+            if self.chat_workers.contains_key(&ticket_id) || self.store.is_chat_busy(&ticket_id) {
+                continue;
+            }
+            if self
+                .store
+                .append_chat_message(&ticket_id, ChatRole::User, message, Vec::new())
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                self.store.set_chat_busy(&ticket_id, true);
+                let handle = tokio::spawn(run_chat_turn(
+                    self.store.clone(),
+                    self.client.clone(),
+                    ticket_id.clone(),
+                ));
+                self.chat_workers.insert(ticket_id, handle);
             }
         }
 

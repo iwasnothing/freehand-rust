@@ -1,7 +1,7 @@
 use crate::model::{now_ms, BoardSnapshot, BoardStore, Column, NewTicketInput, Ticket};
 use crate::scrum_master::ScrumMasterHandle;
 use crate::ui::config_modal::{render_config_modal, ConfigModalState};
-use crate::ui::detail_panel::{render_detail_panel, DetailPanelState};
+use crate::ui::detail_panel::{render_detail_panel, DetailPanelState, DetailTab, TraceFilter};
 use crate::ui::ticket_modal::{render_create_ticket_modal, CreateTicketModalState};
 use gpui::{
     actions, div, prelude::*, px, rgb, rgba, size, App, AsyncApp, Context, FocusHandle, Focusable,
@@ -306,13 +306,121 @@ impl KanbanApp {
     ) {
         self.create_modal = None;
         self.config_modal = None;
-        self.detail_panel = Some(DetailPanelState::new(ticket_id, cx));
+        let initial_col = self
+            .snapshot
+            .tickets
+            .iter()
+            .find(|t| t.id == ticket_id)
+            .map(|t| t.column)
+            .unwrap_or(Column::ToDo);
+        self.detail_panel = Some(DetailPanelState::new(ticket_id, initial_col, cx));
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
     pub fn close_detail_panel(&mut self, cx: &mut Context<Self>) {
         self.detail_panel = None;
+        cx.notify();
+    }
+
+    pub fn set_detail_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.active_tab = tab;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_brief_expanded(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.brief_expanded = !panel.brief_expanded;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_plan_expanded(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.plan_expanded = !panel.plan_expanded;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_gap_expanded(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.gap_expanded = !panel.gap_expanded;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_trace_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            if !panel.expanded_traces.remove(&index) {
+                panel.expanded_traces.insert(index);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_trace_filter(&mut self, filter: TraceFilter, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.trace_filter = filter;
+            cx.notify();
+        }
+    }
+
+    pub fn expand_all_traces(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.detail_panel.as_mut() else {
+            return;
+        };
+        if let Some(ticket) = self
+            .snapshot
+            .tickets
+            .iter()
+            .find(|t| t.id == panel.ticket_id)
+        {
+            for (ix, entry) in ticket.trace.iter().enumerate() {
+                if panel.trace_filter.matches(&entry.kind) {
+                    panel.expanded_traces.insert(ix);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn collapse_all_traces(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.expanded_traces.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_chat_tools(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            if !panel.expanded_chat_tools.remove(&msg_id) {
+                panel.expanded_chat_tools.insert(msg_id);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn submit_chat_message(&mut self, ticket_id: &str, cx: &mut Context<Self>) {
+        let Some(panel) = self.detail_panel.as_mut() else {
+            return;
+        };
+        let body = panel.chat_input.read(cx).text();
+        let trimmed = body.trim().to_string();
+        if trimmed.is_empty() {
+            panel.chat_error = Some("Message cannot be empty.".into());
+            cx.notify();
+            return;
+        }
+        if self.store.is_chat_busy(ticket_id) {
+            panel.chat_error = Some("Agent is still responding to the previous message.".into());
+            cx.notify();
+            return;
+        }
+        panel.chat_error = None;
+        panel.chat_input.update(cx, |input, cx| input.clear(cx));
+        self.scrum.send_chat(ticket_id, trimmed);
         cx.notify();
     }
 
@@ -460,13 +568,18 @@ impl KanbanApp {
                     .text_color(rgb(0x94a3b8))
                     .child(format!("📁 {ws_name}"))
                     .child(format!(
-                        "i{} • {}t{}",
+                        "i{} • {}t{}{}",
                         ticket.current_iteration,
                         ticket.trace.len(),
                         if ticket.comments.is_empty() {
                             String::new()
                         } else {
-                            format!(" • 💬{}", ticket.comments.len())
+                            format!(" • 📝{}", ticket.comments.len())
+                        },
+                        if ticket.chat_history.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" • 💬{}", ticket.chat_history.len())
                         }
                     )),
             )
@@ -768,7 +881,10 @@ impl Render for KanbanApp {
             })
             .when_some(
                 self.detail_panel.as_ref().zip(selected_ticket.as_ref()),
-                |this, (panel, ticket)| this.child(render_detail_panel(panel, ticket, cx)),
+                |this, (panel, ticket)| {
+                    let chat_busy = self.snapshot.chat_busy_tickets.contains(&ticket.id);
+                    this.child(render_detail_panel(panel, ticket, chat_busy, cx))
+                },
             )
     }
 }

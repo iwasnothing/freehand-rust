@@ -1,4 +1,4 @@
-use crate::model::{BoardStore, Column, KanbanConfig, RunOutcome, Ticket, TraceKind};
+use crate::model::{BoardStore, ChatRole, Column, KanbanConfig, RunOutcome, Ticket, TraceKind};
 use freehand_adapters::NormalizedResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 const MAX_EXEC_STEPS_PER_ITER: usize = 24;
 const MAX_REVIEW_STEPS: usize = 12;
+const MAX_CHAT_STEPS: usize = 12;
 const TRACE_PREVIEW_BYTES: usize = 2_000;
 
 pub trait LlmClient: Send + Sync + 'static {
@@ -233,6 +234,49 @@ fn format_comments_block(ticket: &Ticket) -> String {
         .join("\n")
 }
 
+fn format_chat_context_block(ticket: &Ticket) -> String {
+    if ticket.chat_history.is_empty() {
+        return "None".to_string();
+    }
+    let start = ticket.chat_history.len().saturating_sub(10);
+    ticket.chat_history[start..]
+        .iter()
+        .map(|m| {
+            let role = match m.role {
+                ChatRole::User => "user",
+                ChatRole::Assistant => "assistant",
+            };
+            format!("- [{role}]: {}", truncate_utf8(&m.content, 500))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_recent_trace_block(ticket: &Ticket) -> String {
+    if ticket.trace.is_empty() {
+        return "None".to_string();
+    }
+    let start = ticket.trace.len().saturating_sub(12);
+    ticket.trace[start..]
+        .iter()
+        .map(|t| {
+            let detail = truncate_utf8(t.detail.trim(), 240);
+            if detail.is_empty() {
+                format!("- [iter {} | {}] {}", t.iteration, t.kind.label(), t.title)
+            } else {
+                format!(
+                    "- [iter {} | {}] {}: {}",
+                    t.iteration,
+                    t.kind.label(),
+                    t.title,
+                    detail.replace('\n', " ")
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 async fn run_bash_async(cwd: PathBuf, cmd: String, timeout_s: i64, out_file: PathBuf) -> String {
     match tokio::task::spawn_blocking(move || {
         freehand_engine::run_bash(&cwd, &cmd, timeout_s, &out_file)
@@ -262,6 +306,7 @@ pub async fn run_execution_agent(
 
     let mut prior_gap = initial_ticket.latest_gap_analysis.clone();
     let comments_block = format_comments_block(&initial_ticket);
+    let chat_block = format_chat_context_block(&initial_ticket);
 
     for iter in 1..=cfg.max_iterations {
         if !store.is_run_active(&ticket_id, &run_id) {
@@ -280,6 +325,7 @@ pub async fn run_execution_agent(
              Task Description:\n{desc}\n\n\
              Acceptance Criteria:\n{ac}\n\n\
              Human / Review Comments:\n{comments}\n\n\
+             Recent Ticket Chat:\n{chat}\n\n\
              Prior Gap Analysis:\n{gap}\n\n\
              Iteration: {iter}/{max_iter}\n\
              Output a clear numbered step-by-step plan.",
@@ -293,6 +339,7 @@ pub async fn run_execution_agent(
             },
             ac = initial_ticket.acceptance_criteria,
             comments = comments_block,
+            chat = chat_block,
             gap = prior_gap.as_deref().unwrap_or("None"),
             iter = iter,
             max_iter = cfg.max_iterations,
@@ -361,6 +408,7 @@ pub async fn run_execution_agent(
              Task Description: {desc}\n\
              Acceptance Criteria:\n{ac}\n\n\
              Human / Review Comments:\n{comments}\n\n\
+             Recent Ticket Chat:\n{chat}\n\n\
              Execution Plan:\n{plan}\n\n\
              Execute all steps completely, verify your work in the workspace, and summarize what was done.",
             ws = initial_ticket.workspace_dir.display(),
@@ -368,6 +416,7 @@ pub async fn run_execution_agent(
             desc = initial_ticket.description,
             ac = initial_ticket.acceptance_criteria,
             comments = comments_block,
+            chat = chat_block,
             plan = plan_text,
         );
         let mut items = vec![serde_json::json!({"role": "user", "content": exec_prompt})];
@@ -823,4 +872,157 @@ pub async fn run_review_agent(
             );
         }
     }
+}
+
+struct ChatBusyGuard {
+    store: BoardStore,
+    ticket_id: String,
+}
+
+impl Drop for ChatBusyGuard {
+    fn drop(&mut self) {
+        self.store.set_chat_busy(&self.ticket_id, false);
+    }
+}
+
+/// Runs a single conversational turn inside a ticket without changing its Kanban column.
+/// Grounded in the ticket's current state, conversation history, and workspace directory.
+pub async fn run_chat_turn(
+    store: BoardStore,
+    client: Arc<dyn LlmClient>,
+    ticket_id: String,
+) {
+    let _guard = ChatBusyGuard {
+        store: store.clone(),
+        ticket_id: ticket_id.clone(),
+    };
+
+    let Some(ticket) = store.get_ticket(&ticket_id) else {
+        return;
+    };
+    let cfg = store.config();
+    let token = resolve_token(&store, &cfg);
+    let log_dir = store.kanban_dir().join("logs").join(&ticket_id);
+    let _ = std::fs::create_dir_all(&log_dir);
+    let transcript_path = log_dir.join("chat_transcript.json");
+
+    let base_prompt = freehand_engine::load_prompt(
+        &transcript_path.to_string_lossy(),
+        r#"{"type":"input_image"}"#,
+        false,
+    );
+    let instructions = format!(
+        "{base_prompt}\n\n\
+         You are the FreeHand Ticket Assistant chatting directly with the user inside Kanban ticket {id}.\n\
+         Answer based on the ticket's current state, conversation history, and workspace ({ws}).\n\
+         Stay read-only when using the bash tool to inspect files, git status/diff, or run checks/tests, \
+         unless the user explicitly asks you to modify files in chat.\n\
+         Do NOT assume the ticket has moved columns. Respond in clear, concise Markdown.\n\n\
+         --- CURRENT TICKET STATE ---\n\
+         Status Column: {col}\n\
+         Iteration: {iter}\n\
+         Objective: {obj}\n\
+         Description: {desc}\n\
+         Acceptance Criteria:\n{ac}\n\
+         Blocked Reason: {blocked}\n\
+         Latest Plan:\n{plan}\n\
+         Latest Gap Analysis:\n{gap}\n\
+         Review Comments:\n{comments}\n\
+         Recent Execution Trace:\n{trace}",
+        id = ticket.id,
+        ws = ticket.workspace_dir.display(),
+        col = ticket.column.label(),
+        iter = ticket.current_iteration,
+        obj = ticket.objective,
+        desc = if ticket.description.is_empty() {
+            "(none)"
+        } else {
+            &ticket.description
+        },
+        ac = ticket.acceptance_criteria,
+        blocked = ticket.blocked_reason.as_deref().unwrap_or("None"),
+        plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
+        gap = ticket.latest_gap_analysis.as_deref().unwrap_or("(none)"),
+        comments = format_comments_block(&ticket),
+        trace = format_recent_trace_block(&ticket),
+    );
+
+    let tools = freehand_engine::tool_specs("user", false);
+    let mut items: Vec<Value> = ticket
+        .chat_history
+        .iter()
+        .map(|m| {
+            let role = match m.role {
+                ChatRole::User => "user",
+                ChatRole::Assistant => "assistant",
+            };
+            serde_json::json!({
+                "role": role,
+                "content": m.content,
+            })
+        })
+        .collect();
+
+    if items.is_empty() {
+        return;
+    }
+
+    let mut final_reply = String::new();
+    let mut tool_summary: Vec<String> = Vec::new();
+
+    for step in 1..=MAX_CHAT_STEPS {
+        if store.get_ticket(&ticket_id).is_none() {
+            return;
+        }
+        let resp = match client
+            .invoke(&cfg, &token, &instructions, &items, &tools)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = store.append_chat_message(
+                    &ticket_id,
+                    ChatRole::Assistant,
+                    format!("**Error:** Failed to reach LLM provider: `{err}`"),
+                    tool_summary,
+                );
+                return;
+            }
+        };
+
+        if let Some(arr) = resp.output.as_array() {
+            for item in arr {
+                items.push(item.clone());
+            }
+        }
+        let (reply_text, tool_calls) = extract_reply_and_tool_calls(&resp);
+        if !reply_text.trim().is_empty() {
+            final_reply = reply_text;
+        }
+        if tool_calls.is_empty() {
+            break;
+        }
+
+        for (idx, (call_id, cmd, timeout_s)) in tool_calls.into_iter().enumerate() {
+            let out_file = log_dir.join(format!("chat_s{step}_c{}.txt", idx + 1));
+            let output =
+                run_bash_async(ticket.workspace_dir.clone(), cmd.clone(), timeout_s, out_file)
+                    .await;
+            let short_cmd = truncate_utf8(cmd.trim(), 100).replace('\n', " ");
+            let short_out = truncate_utf8(output.trim(), 160).replace('\n', " ");
+            tool_summary.push(format!("`{short_cmd}` -> {short_out}"));
+            items.push(serde_json::json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output,
+            }));
+        }
+    }
+
+    let reply = if final_reply.trim().is_empty() {
+        "(No response generated.)".to_string()
+    } else {
+        final_reply
+    };
+    let _ = store.append_chat_message(&ticket_id, ChatRole::Assistant, reply, tool_summary);
 }

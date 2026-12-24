@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -151,6 +152,23 @@ pub struct ReviewComment {
     pub body: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub role: ChatRole,
+    pub timestamp_ms: u64,
+    pub content: String,
+    #[serde(default)]
+    pub tool_summary: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
@@ -172,6 +190,8 @@ pub struct Ticket {
     pub trace: Vec<TraceEntry>,
     #[serde(default)]
     pub comments: Vec<ReviewComment>,
+    #[serde(default)]
+    pub chat_history: Vec<ChatMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +269,7 @@ pub struct BoardSnapshot {
     pub tickets: Vec<Ticket>,
     pub config: KanbanConfig,
     pub load_warnings: Vec<String>,
+    pub chat_busy_tickets: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +296,7 @@ struct StoreInner {
     state: Mutex<BoardState>,
     config: Mutex<KanbanConfig>,
     load_warnings: Mutex<Vec<String>>,
+    chat_busy: Mutex<HashSet<String>>,
     revision: AtomicU64,
 }
 
@@ -341,6 +363,7 @@ impl BoardStore {
                 state: Mutex::new(state),
                 config: Mutex::new(config),
                 load_warnings: Mutex::new(load_warnings),
+                chat_busy: Mutex::new(HashSet::new()),
                 revision: AtomicU64::new(1),
             }),
         };
@@ -383,11 +406,13 @@ impl BoardStore {
         let tickets = self.inner.state.lock().unwrap().tickets.clone();
         let config = self.inner.config.lock().unwrap().clone();
         let load_warnings = self.inner.load_warnings.lock().unwrap().clone();
+        let chat_busy_tickets = self.inner.chat_busy.lock().unwrap().clone();
         BoardSnapshot {
             revision: self.revision(),
             tickets,
             config,
             load_warnings,
+            chat_busy_tickets,
         }
     }
 
@@ -487,6 +512,7 @@ impl BoardStore {
                 detail: "Added to To-Do queue.".into(),
             }],
             comments: Vec::new(),
+            chat_history: Vec::new(),
         };
         guard.tickets.push(ticket.clone());
         self.persist_state_locked(&guard)?;
@@ -798,6 +824,54 @@ impl BoardStore {
         drop(guard);
         self.bump();
         Ok(Some(comment))
+    }
+
+    pub fn append_chat_message(
+        &self,
+        ticket_id: &str,
+        role: ChatRole,
+        content: impl Into<String>,
+        tool_summary: Vec<String>,
+    ) -> Result<Option<ChatMessage>> {
+        let content = content.into().trim().to_string();
+        if content.is_empty() {
+            return Err(GuiError::Invalid("Chat message cannot be empty".into()));
+        }
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) else {
+            return Ok(None);
+        };
+        let msg = ChatMessage {
+            id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+            role,
+            timestamp_ms: ts,
+            content,
+            tool_summary,
+        };
+        ticket.chat_history.push(msg.clone());
+        ticket.updated_at_ms = ts;
+        self.persist_state_locked(&guard)?;
+        drop(guard);
+        self.bump();
+        Ok(Some(msg))
+    }
+
+    pub fn set_chat_busy(&self, ticket_id: &str, busy: bool) {
+        let mut guard = self.inner.chat_busy.lock().unwrap();
+        let changed = if busy {
+            guard.insert(ticket_id.to_string())
+        } else {
+            guard.remove(ticket_id)
+        };
+        drop(guard);
+        if changed {
+            self.bump();
+        }
+    }
+
+    pub fn is_chat_busy(&self, ticket_id: &str) -> bool {
+        self.inner.chat_busy.lock().unwrap().contains(ticket_id)
     }
 
     /// Test helper: force a ticket's heartbeat timestamp backwards in time.

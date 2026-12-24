@@ -1,7 +1,8 @@
 use freehand_adapters::{NormalizedResponse, NormalizedUsage};
 use freehand_gui::agent::{parse_review_verdict, LlmClient};
 use freehand_gui::model::{
-    BoardStore, Column, KanbanConfig, NewTicketInput, TraceKind, DEFAULT_MAX_CONCURRENT_AGENTS,
+    BoardStore, ChatRole, Column, KanbanConfig, NewTicketInput, TraceKind,
+    DEFAULT_MAX_CONCURRENT_AGENTS,
 };
 use freehand_gui::scrum_master::ScrumMaster;
 use serde_json::Value;
@@ -52,6 +53,7 @@ fn bash_call_response(call_id: &str, cmd: &str) -> NormalizedResponse {
 struct RecordedCall {
     _instructions: String,
     user_prompt: String,
+    items: Vec<Value>,
 }
 
 struct ScriptedLlm {
@@ -85,6 +87,15 @@ impl ScriptedLlm {
             .map(|c| c.user_prompt.clone())
             .collect()
     }
+
+    fn recorded_items(&self) -> Vec<Vec<Value>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.items.clone())
+            .collect()
+    }
 }
 
 impl LlmClient for ScriptedLlm {
@@ -106,6 +117,7 @@ impl LlmClient for ScriptedLlm {
         self.calls.lock().unwrap().push(RecordedCall {
             _instructions: instructions.to_string(),
             user_prompt,
+            items: items.to_vec(),
         });
         let delay = self.delay;
         let next = self.responses.lock().unwrap().pop_front();
@@ -668,4 +680,93 @@ fn validation_errors_omit_internal_invalid_state_prefix() {
         })
         .unwrap_err();
     assert_eq!(err.to_string(), "Objective is required");
+}
+
+#[tokio::test]
+async fn ticket_chat_preserves_column_and_uses_history_and_workspace() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("notes.txt"), "workspace-secret-42\n").unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Inspect workspace notes".into(),
+            description: "Check notes.txt".into(),
+            acceptance_criteria: "Confirm value".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+
+    // Move ticket to HumanReview so Scrum Master will NOT auto-run execution on it.
+    store
+        .move_ticket_manual(&ticket.id, Column::HumanReview)
+        .unwrap();
+
+    let llm = ScriptedLlm::new(vec![
+        // Turn 1: agent runs a bash command to inspect the workspace, then replies.
+        bash_call_response("chat_call_1", "cat notes.txt"),
+        text_response("I checked `notes.txt` and found **workspace-secret-42**."),
+        // Turn 2: follow-up turn referencing conversation history.
+        text_response("Yes, the value from `notes.txt` is `workspace-secret-42`."),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm.clone());
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(20)).run_loop());
+
+    // Turn 1
+    handle.send_chat(&ticket.id, "What is inside notes.txt?".into());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let t = store.get_ticket(&ticket.id).unwrap();
+        if t.chat_history.len() == 2 && !store.is_chat_busy(&ticket.id) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for chat turn 1"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let after_t1 = store.get_ticket(&ticket.id).unwrap();
+    assert_eq!(after_t1.column, Column::HumanReview);
+    assert_eq!(after_t1.chat_history[0].role, ChatRole::User);
+    assert_eq!(after_t1.chat_history[1].role, ChatRole::Assistant);
+    assert!(after_t1.chat_history[1].content.contains("workspace-secret-42"));
+    assert_eq!(after_t1.chat_history[1].tool_summary.len(), 1);
+    assert!(after_t1.chat_history[1].tool_summary[0].contains("cat notes.txt"));
+
+    // Turn 2
+    handle.send_chat(&ticket.id, "Can you repeat that value?".into());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let t = store.get_ticket(&ticket.id).unwrap();
+        if t.chat_history.len() == 4 && !store.is_chat_busy(&ticket.id) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for chat turn 2"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    // Verify ticket never moved out of HumanReview and persisted to disk.
+    let reloaded = BoardStore::open(tmp.path()).unwrap();
+    let final_ticket = reloaded.get_ticket(&ticket.id).unwrap();
+    assert_eq!(final_ticket.column, Column::HumanReview);
+    assert_eq!(final_ticket.chat_history.len(), 4);
+
+    // Verify Turn 2 received the full prior conversation history (user1, assistant1, user2).
+    let calls = llm.recorded_items();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].len(), 3);
+    assert_eq!(calls[2][0]["role"], "user");
+    assert_eq!(calls[2][1]["role"], "assistant");
+    assert_eq!(calls[2][2]["role"], "user");
 }
