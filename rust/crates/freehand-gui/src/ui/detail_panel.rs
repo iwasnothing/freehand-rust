@@ -1,6 +1,8 @@
+use crate::memory::{MemoryEdgeView, MemoryItemView, TicketMemoryView};
 use crate::model::{ChatRole, Column, Ticket, TraceEntry, TraceKind};
 use crate::ui::board::KanbanApp;
 use crate::ui::markdown::{count_plan_steps, render_code_box, render_markdown, summarize_one_line};
+use crate::ui::memory_explorer::{edge_rel_hex, item_kind_hex};
 use crate::ui::text_input::TextInput;
 use gpui::{div, prelude::*, px, rgb, rgba, AnyElement, Context, Entity, FontWeight, MouseButton};
 use std::collections::HashSet;
@@ -9,7 +11,34 @@ use std::collections::HashSet;
 pub enum DetailTab {
     Overview,
     Trace,
+    Memory,
     Chat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketMemoryScope {
+    All,
+    Ticket,
+    Workspace,
+    Global,
+}
+
+impl TicketMemoryScope {
+    pub const ALL: [TicketMemoryScope; 4] = [
+        TicketMemoryScope::All,
+        TicketMemoryScope::Ticket,
+        TicketMemoryScope::Workspace,
+        TicketMemoryScope::Global,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TicketMemoryScope::All => "All Scopes",
+            TicketMemoryScope::Ticket => "Ticket",
+            TicketMemoryScope::Workspace => "Workspace",
+            TicketMemoryScope::Global => "Global",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,16 +48,18 @@ pub enum TraceFilter {
     Steps,
     Tools,
     Reviews,
+    Memory,
     Errors,
 }
 
 impl TraceFilter {
-    pub const ALL: [TraceFilter; 6] = [
+    pub const ALL: [TraceFilter; 7] = [
         TraceFilter::All,
         TraceFilter::Plans,
         TraceFilter::Steps,
         TraceFilter::Tools,
         TraceFilter::Reviews,
+        TraceFilter::Memory,
         TraceFilter::Errors,
     ];
 
@@ -39,6 +70,7 @@ impl TraceFilter {
             TraceFilter::Steps => "Steps",
             TraceFilter::Tools => "Bash",
             TraceFilter::Reviews => "Reviews",
+            TraceFilter::Memory => "Memory",
             TraceFilter::Errors => "Errors",
         }
     }
@@ -53,6 +85,7 @@ impl TraceFilter {
                 kind,
                 TraceKind::SelfReview | TraceKind::AgentReview | TraceKind::GapAnalysis
             ),
+            TraceFilter::Memory => matches!(kind, TraceKind::Memory),
             TraceFilter::Errors => matches!(kind, TraceKind::Error),
         }
     }
@@ -69,6 +102,10 @@ pub struct DetailPanelState {
     pub trace_filter: TraceFilter,
     pub comment_input: Entity<TextInput>,
     pub chat_input: Entity<TextInput>,
+    pub memory_search_input: Entity<TextInput>,
+    pub memory_scope: TicketMemoryScope,
+    pub memory_view: Option<TicketMemoryView>,
+    pub memory_loading: bool,
     pub error: Option<String>,
     pub chat_error: Option<String>,
 }
@@ -91,6 +128,14 @@ impl DetailPanelState {
                 2,
             )
         });
+        let memory_search_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "Filter ticket, workspace, or global memory...",
+                false,
+                1,
+            )
+        });
         Self {
             ticket_id,
             active_tab: DetailTab::Overview,
@@ -102,6 +147,10 @@ impl DetailPanelState {
             trace_filter: TraceFilter::All,
             comment_input,
             chat_input,
+            memory_search_input,
+            memory_scope: TicketMemoryScope::All,
+            memory_view: None,
+            memory_loading: false,
             error: None,
             chat_error: None,
         }
@@ -395,6 +444,22 @@ pub fn render_detail_panel(
                             }),
                         ))
                         .child(tab_btn(
+                            "tab-memory",
+                            match &panel.memory_view {
+                                Some(v) => format!(
+                                    "Memory ({})",
+                                    v.ticket_items.len()
+                                        + v.workspace_items.len()
+                                        + v.global_items.len()
+                                ),
+                                None => "Memory".to_string(),
+                            },
+                            panel.active_tab == DetailTab::Memory,
+                            cx.listener(|app, _, _, cx| {
+                                app.set_detail_tab(DetailTab::Memory, cx);
+                            }),
+                        ))
+                        .child(tab_btn(
                             "tab-chat",
                             if chat_busy {
                                 format!("Agent Chat ({}) • …", ticket.chat_history.len())
@@ -411,6 +476,7 @@ pub fn render_detail_panel(
                 .child(match panel.active_tab {
                     DetailTab::Overview => render_overview_tab(panel, ticket, cx).into_any_element(),
                     DetailTab::Trace => render_trace_tab(panel, ticket, cx).into_any_element(),
+                    DetailTab::Memory => render_memory_tab(panel, cx).into_any_element(),
                     DetailTab::Chat => {
                         render_chat_tab(panel, ticket, chat_busy, cx).into_any_element()
                     }
@@ -666,6 +732,324 @@ fn render_overview_tab(
                         )),
                 ),
         )
+}
+
+fn render_memory_tab(
+    panel: &DetailPanelState,
+    cx: &mut Context<KanbanApp>,
+) -> impl IntoElement {
+    let view = panel.memory_view.as_ref();
+    let scope = panel.memory_scope;
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        // Toolbar: search + scope pills + refresh
+        .child(
+            div()
+                .px_6()
+                .py_3()
+                .border_b_1()
+                .border_color(rgb(0x1e293b))
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(panel.memory_search_input.clone()))
+                        .child(action_btn(
+                            "ticket-mem-filter-btn",
+                            "Filter",
+                            0x0284c7,
+                            cx.listener(|app, _, _, cx| {
+                                app.refresh_ticket_memory(cx);
+                            }),
+                        ))
+                        .child(action_btn(
+                            "ticket-mem-refresh-btn",
+                            if panel.memory_loading {
+                                "Loading…"
+                            } else {
+                                "Refresh"
+                            },
+                            0x334155,
+                            cx.listener(|app, _, _, cx| {
+                                app.refresh_ticket_memory(cx);
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .children(TicketMemoryScope::ALL.into_iter().enumerate().map(
+                                    |(i, s)| {
+                                        let active = scope == s;
+                                        div()
+                                            .id(("ticket-mem-scope", i))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(if active {
+                                                rgba(0x22d3ee22)
+                                            } else {
+                                                rgb(0x1e293b)
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                rgb(0x22d3ee)
+                                            } else {
+                                                rgb(0x334155)
+                                            })
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if active {
+                                                rgb(0x67e8f9)
+                                            } else {
+                                                rgb(0x94a3b8)
+                                            })
+                                            .cursor_pointer()
+                                            .child(s.label())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    app.set_ticket_memory_scope(s, cx);
+                                                }),
+                                            )
+                                    },
+                                )),
+                        )
+                        .when_some(view, |this, v| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x64748b))
+                                    .child(format!(
+                                        "{} • {}",
+                                        v.ticket_group, v.workspace_group
+                                    )),
+                            )
+                        }),
+                ),
+        )
+        // Scrollable Memory Sections
+        .child(
+            div()
+                .id("ticket-memory-scroll-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_6()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .when(view.is_none(), |this| {
+                    this.child(
+                        div()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(rgb(0x1e293b))
+                            .border_1()
+                            .border_color(rgb(0x334155))
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child("Loading ticket memory from grit-core…"),
+                    )
+                })
+                .when_some(view, |this, v| {
+                    let show_ticket =
+                        matches!(scope, TicketMemoryScope::All | TicketMemoryScope::Ticket);
+                    let show_ws =
+                        matches!(scope, TicketMemoryScope::All | TicketMemoryScope::Workspace);
+                    let show_global =
+                        matches!(scope, TicketMemoryScope::All | TicketMemoryScope::Global);
+                    this.when(show_ticket, |el| {
+                        el.child(render_ticket_memory_section(
+                            "Ticket Episodic Memory",
+                            &v.ticket_group,
+                            0xa78bfa,
+                            &v.ticket_items,
+                            &v.edges_by_node,
+                        ))
+                    })
+                    .when(show_ws, |el| {
+                        el.child(render_ticket_memory_section(
+                            "Workspace Knowledge",
+                            &v.workspace_group,
+                            0x34d399,
+                            &v.workspace_items,
+                            &v.edges_by_node,
+                        ))
+                    })
+                    .when(show_global, |el| {
+                        el.child(render_ticket_memory_section(
+                            "Global Rules & Lessons",
+                            "global",
+                            0x22d3ee,
+                            &v.global_items,
+                            &v.edges_by_node,
+                        ))
+                    })
+                }),
+        )
+}
+
+fn render_ticket_memory_section(
+    heading: &'static str,
+    group_label: &str,
+    accent_hex: u32,
+    items: &[MemoryItemView],
+    edges_by_node: &std::collections::HashMap<uuid::Uuid, Vec<MemoryEdgeView>>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(accent_hex))
+                                .child(format!("{heading} ({})", items.len())),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(0x1e293b))
+                                .text_xs()
+                                .text_color(rgb(0x64748b))
+                                .child(group_label.to_string()),
+                        ),
+                ),
+        )
+        .when(items.is_empty(), |this| {
+            this.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x1e293b))
+                    .border_1()
+                    .border_color(rgb(0x334155))
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child("No memory items in this scope yet."),
+            )
+        })
+        .children(items.iter().map(|item| {
+            let kind_color = item_kind_hex(&item.kind);
+            let edges = edges_by_node
+                .get(&item.id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            div()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(0x1e293b))
+                .border_1()
+                .border_color(if item.active {
+                    rgb(0x334155)
+                } else {
+                    rgb(0x92400e)
+                })
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(kind_color))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0x020617))
+                                .child(item.kind.label().to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf8fafc))
+                                .child(item.title.clone()),
+                        )
+                        .when(!item.active, |el| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgba(0xfbbf2422))
+                                    .text_xs()
+                                    .text_color(rgb(0xfde68a))
+                                    .child("SUPERSEDED"),
+                            )
+                        }),
+                )
+                .child(render_markdown(&item.content))
+                .when(!edges.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .pt_1p5()
+                            .border_t_1()
+                            .border_color(rgb(0x334155))
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(edges.iter().take(6).map(|e| {
+                                let rc = edge_rel_hex(&e.rel);
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(0x0f172a))
+                                    .border_1()
+                                    .border_color(rgb(rc))
+                                    .text_xs()
+                                    .text_color(rgb(0xcbd5e1))
+                                    .child(format!(
+                                        "{} -> {}{}",
+                                        e.rel,
+                                        e.dst_label,
+                                        if e.is_active() { "" } else { " (invalidated)" }
+                                    ))
+                            })),
+                    )
+                })
+        }))
 }
 
 fn render_trace_tab(

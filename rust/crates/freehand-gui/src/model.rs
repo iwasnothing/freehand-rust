@@ -1,3 +1,4 @@
+use crate::memory::{ticket_group, MemoryStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write;
@@ -99,6 +100,7 @@ pub enum TraceKind {
     SelfReview,
     AgentReview,
     GapAnalysis,
+    Memory,
     Error,
     System,
 }
@@ -114,6 +116,7 @@ impl TraceKind {
             TraceKind::SelfReview => "SELF-REVIEW",
             TraceKind::AgentReview => "AGENT-REVIEW",
             TraceKind::GapAnalysis => "GAP ANALYSIS",
+            TraceKind::Memory => "MEMORY",
             TraceKind::Error => "ERROR",
             TraceKind::System => "SYSTEM",
         }
@@ -129,6 +132,7 @@ impl TraceKind {
             TraceKind::SelfReview => 0xa78bfa,
             TraceKind::AgentReview => 0xc084fc,
             TraceKind::GapAnalysis => 0xf59e0b,
+            TraceKind::Memory => 0x22d3ee,
             TraceKind::Error => 0xef4444,
             TraceKind::System => 0x64748b,
         }
@@ -293,6 +297,7 @@ pub struct NewTicketInput {
 struct StoreInner {
     home: PathBuf,
     kanban_dir: PathBuf,
+    memory: MemoryStore,
     state: Mutex<BoardState>,
     config: Mutex<KanbanConfig>,
     load_warnings: Mutex<Vec<String>>,
@@ -356,10 +361,18 @@ impl BoardStore {
             seed_config_from_user_home(home)
         };
 
+        let memory_db_path = kanban_dir.join("memory.db");
+        let device_id = format!(
+            "freehand-{}",
+            std::env::var("USER").unwrap_or_else(|_| "local".into())
+        );
+        let memory = MemoryStore::open(&memory_db_path, &device_id)?;
+
         let store = Self {
             inner: Arc::new(StoreInner {
                 home: home.to_path_buf(),
                 kanban_dir,
+                memory,
                 state: Mutex::new(state),
                 config: Mutex::new(config),
                 load_warnings: Mutex::new(load_warnings),
@@ -369,6 +382,10 @@ impl BoardStore {
         };
         store.persist_config()?;
         Ok(store)
+    }
+
+    pub fn memory(&self) -> MemoryStore {
+        self.inner.memory.clone()
     }
 
     pub fn home(&self) -> &Path {
@@ -517,6 +534,7 @@ impl BoardStore {
         guard.tickets.push(ticket.clone());
         self.persist_state_locked(&guard)?;
         drop(guard);
+        let _ = self.inner.memory.record_ticket_created(&ticket);
         self.bump();
         Ok(ticket)
     }
@@ -574,8 +592,13 @@ impl BoardStore {
             title: format!("Moved {} -> {}", from.label(), target.label()),
             detail: "Manual move by user.".into(),
         });
+        let updated_ticket = ticket.clone();
         self.persist_state_locked(&guard)?;
         drop(guard);
+        let _ = self.inner.memory.record_ticket_status(
+            &updated_ticket,
+            &format!("Manual move {} -> {}", from.label(), target.label()),
+        );
         self.bump();
         Ok(true)
     }
@@ -671,10 +694,12 @@ impl BoardStore {
             iteration: ticket.current_iteration,
             kind: TraceKind::Error,
             title: "Moved to Blocked (stalled)".into(),
-            detail: reason,
+            detail: reason.clone(),
         });
+        let stalled_ticket = ticket.clone();
         self.persist_state_locked(&guard)?;
         drop(guard);
+        let _ = self.inner.memory.record_blocker(&stalled_ticket, &reason);
         self.bump();
         Ok(true)
     }
@@ -818,10 +843,33 @@ impl BoardStore {
                 TraceKind::GapAnalysis
             },
             title: format!("Comment from {author}"),
-            detail: body,
+            detail: body.clone(),
         });
+        let ticket_snapshot = ticket.clone();
         self.persist_state_locked(&guard)?;
         drop(guard);
+        let _ = self.inner.memory.record_episode(
+            &ticket_snapshot.id,
+            &format!("comment:{author}"),
+            if author == "human" {
+                "human_comment"
+            } else {
+                "review_comment"
+            },
+            &format!("Comment from {author}"),
+            &body,
+        );
+        if author != "human" {
+            let tg = ticket_group(&ticket_snapshot.id);
+            let _ = self.inner.memory.record_lesson(
+                &tg,
+                Some(&ticket_snapshot.workspace_dir),
+                &ticket_snapshot.id,
+                &body,
+                "review_gap_candidate",
+                &[],
+            );
+        }
         self.bump();
         Ok(Some(comment))
     }

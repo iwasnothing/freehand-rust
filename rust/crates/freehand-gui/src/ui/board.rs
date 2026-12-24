@@ -1,8 +1,13 @@
+use crate::memory::{ExplorerScopeFilter, ExplorerTypeFilter};
 use crate::model::{now_ms, BoardSnapshot, BoardStore, Column, NewTicketInput, Ticket};
 use crate::scrum_master::ScrumMasterHandle;
 use crate::ui::config_modal::{render_config_modal, ConfigModalState};
-use crate::ui::detail_panel::{render_detail_panel, DetailPanelState, DetailTab, TraceFilter};
+use crate::ui::detail_panel::{
+    render_detail_panel, DetailPanelState, DetailTab, TicketMemoryScope, TraceFilter,
+};
+use crate::ui::memory_explorer::{render_memory_explorer, MemoryExplorerState};
 use crate::ui::ticket_modal::{render_create_ticket_modal, CreateTicketModalState};
+use uuid::Uuid;
 use gpui::{
     actions, div, prelude::*, px, rgb, rgba, size, App, AsyncApp, Context, FocusHandle, Focusable,
     Half, KeyBinding, MouseButton, Pixels, Point, Render, WeakEntity, Window,
@@ -77,6 +82,7 @@ pub struct KanbanApp {
     create_modal: Option<CreateTicketModalState>,
     config_modal: Option<ConfigModalState>,
     detail_panel: Option<DetailPanelState>,
+    memory_explorer: Option<MemoryExplorerState>,
 }
 
 impl Focusable for KanbanApp {
@@ -128,6 +134,7 @@ impl KanbanApp {
             create_modal: None,
             config_modal: None,
             detail_panel: None,
+            memory_explorer: None,
         }
     }
 
@@ -139,6 +146,7 @@ impl KanbanApp {
     pub fn open_create_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config_modal = None;
         self.detail_panel = None;
+        self.memory_explorer = None;
         self.create_modal = Some(CreateTicketModalState::new(&self.default_workspace, cx));
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -150,11 +158,15 @@ impl KanbanApp {
     }
 
     pub fn close_active_overlay(&mut self, cx: &mut Context<Self>) {
-        if self.create_modal.is_some() || self.config_modal.is_some() || self.detail_panel.is_some()
+        if self.create_modal.is_some()
+            || self.config_modal.is_some()
+            || self.detail_panel.is_some()
+            || self.memory_explorer.is_some()
         {
             self.create_modal = None;
             self.config_modal = None;
             self.detail_panel = None;
+            self.memory_explorer = None;
             cx.notify();
         }
     }
@@ -222,6 +234,7 @@ impl KanbanApp {
     pub fn open_config_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.create_modal = None;
         self.detail_panel = None;
+        self.memory_explorer = None;
         let cfg = self.store.config();
         self.config_modal = Some(ConfigModalState::from_config(&cfg, cx));
         window.focus(&self.focus_handle, cx);
@@ -306,6 +319,7 @@ impl KanbanApp {
     ) {
         self.create_modal = None;
         self.config_modal = None;
+        self.memory_explorer = None;
         let initial_col = self
             .snapshot
             .tickets
@@ -328,6 +342,167 @@ impl KanbanApp {
             panel.active_tab = tab;
             cx.notify();
         }
+        if tab == DetailTab::Memory {
+            self.refresh_ticket_memory(cx);
+        }
+    }
+
+    pub fn set_ticket_memory_scope(&mut self, scope: TicketMemoryScope, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.memory_scope = scope;
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_ticket_memory(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.detail_panel.as_mut() else {
+            return;
+        };
+        let ticket_id = panel.ticket_id.clone();
+        let query = panel.memory_search_input.read(cx).text();
+        let Some(ticket) = self.store.get_ticket(&ticket_id) else {
+            return;
+        };
+        panel.memory_loading = true;
+        cx.notify();
+
+        let mem = self.store.memory();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let view = cx
+                .background_executor()
+                .spawn(async move {
+                    let q = if query.trim().is_empty() {
+                        None
+                    } else {
+                        Some(query.as_str())
+                    };
+                    mem.query_ticket_memory(&ticket, q)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(panel) = app.detail_panel.as_mut() {
+                    if panel.ticket_id == ticket_id {
+                        panel.memory_view = Some(view);
+                        panel.memory_loading = false;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    // --- Global Memory Explorer Controls ---
+
+    pub fn open_memory_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_modal = None;
+        self.config_modal = None;
+        self.detail_panel = None;
+        self.memory_explorer = Some(MemoryExplorerState::new(cx));
+        window.focus(&self.focus_handle, cx);
+        self.refresh_memory_explorer(cx);
+    }
+
+    pub fn close_memory_explorer(&mut self, cx: &mut Context<Self>) {
+        self.memory_explorer = None;
+        cx.notify();
+    }
+
+    pub fn apply_memory_explorer_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(exp) = self.memory_explorer.as_mut() {
+            exp.filter.query = exp.search_input.read(cx).text();
+        }
+        self.refresh_memory_explorer(cx);
+    }
+
+    pub fn clear_memory_explorer_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(exp) = self.memory_explorer.as_mut() {
+            exp.search_input.update(cx, |input, cx| input.clear(cx));
+            exp.filter.query.clear();
+            exp.filter.exact_group = None;
+        }
+        self.refresh_memory_explorer(cx);
+    }
+
+    pub fn set_memory_explorer_scope(
+        &mut self,
+        scope: ExplorerScopeFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(exp) = self.memory_explorer.as_mut() {
+            exp.filter.scope = scope;
+            exp.filter.exact_group = None;
+        }
+        self.refresh_memory_explorer(cx);
+    }
+
+    pub fn set_memory_explorer_type(
+        &mut self,
+        ty: ExplorerTypeFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(exp) = self.memory_explorer.as_mut() {
+            exp.filter.item_type = ty;
+        }
+        self.refresh_memory_explorer(cx);
+    }
+
+    pub fn toggle_memory_explorer_superseded(&mut self, cx: &mut Context<Self>) {
+        if let Some(exp) = self.memory_explorer.as_mut() {
+            exp.filter.include_superseded = !exp.filter.include_superseded;
+        }
+        self.refresh_memory_explorer(cx);
+    }
+
+    pub fn toggle_memory_explorer_exact_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        if let Some(exp) = self.memory_explorer.as_mut() {
+            if exp.filter.exact_group.as_deref() == Some(group_id.as_str()) {
+                exp.filter.exact_group = None;
+            } else {
+                exp.filter.exact_group = Some(group_id);
+            }
+        }
+        self.refresh_memory_explorer(cx);
+    }
+
+    pub fn select_memory_explorer_item(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Some(exp) = self.memory_explorer.as_mut() {
+            exp.selected_id = Some(id);
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_memory_explorer(&mut self, cx: &mut Context<Self>) {
+        let Some(exp) = self.memory_explorer.as_mut() else {
+            return;
+        };
+        exp.filter.query = exp.search_input.read(cx).text();
+        let filter = exp.filter.clone();
+        exp.loading = true;
+        cx.notify();
+
+        let mem = self.store.memory();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mem.explore_memory(&filter) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(exp) = app.memory_explorer.as_mut() {
+                    exp.result = result;
+                    exp.loading = false;
+                    if let Some(sel) = exp.selected_id {
+                        if !exp.result.items.iter().any(|i| i.id == sel) {
+                            exp.selected_id = exp.result.items.first().map(|i| i.id);
+                        }
+                    } else {
+                        exp.selected_id = exp.result.items.first().map(|i| i.id);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_brief_expanded(&mut self, cx: &mut Context<Self>) {
@@ -436,6 +611,9 @@ impl KanbanApp {
             .unwrap_or(false)
         {
             self.scrum.cancel_ticket(ticket_id);
+            if target == Column::Done {
+                self.scrum.consolidate_done(ticket_id);
+            }
             self.scrum.wake();
             self.refresh(cx);
         }
@@ -453,10 +631,11 @@ impl KanbanApp {
             return;
         };
         let body = panel.comment_input.read(cx).text();
-        match self.store.add_comment(ticket_id, "human", body) {
+        match self.store.add_comment(ticket_id, "human", body.clone()) {
             Ok(_) => {
                 panel.error = None;
                 panel.comment_input.update(cx, |input, cx| input.clear(cx));
+                self.scrum.distill_human_comment(ticket_id, body);
                 if move_to_todo {
                     let _ = self.store.move_ticket_manual(ticket_id, Column::ToDo);
                     self.scrum.cancel_ticket(ticket_id);
@@ -677,6 +856,28 @@ impl Render for KanbanApp {
                             )
                             .child(
                                 div()
+                                    .id("open-memory-explorer-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(rgba(0x22d3ee1a))
+                                    .border_1()
+                                    .border_color(rgb(0x0891b2))
+                                    .hover(|s| s.bg(rgba(0x22d3ee33)))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(0x67e8f9))
+                                    .cursor_pointer()
+                                    .child("🧠 Memory")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_memory_explorer(window, cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .id("open-config-btn")
                                     .px_3()
                                     .py_1p5()
@@ -878,6 +1079,9 @@ impl Render for KanbanApp {
             })
             .when_some(self.config_modal.as_ref(), |this, modal| {
                 this.child(render_config_modal(modal, cx))
+            })
+            .when_some(self.memory_explorer.as_ref(), |this, explorer| {
+                this.child(render_memory_explorer(explorer, cx))
             })
             .when_some(
                 self.detail_panel.as_ref().zip(selected_ticket.as_ref()),

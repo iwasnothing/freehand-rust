@@ -1,3 +1,4 @@
+use crate::memory::{workspace_group, GLOBAL_GROUP};
 use crate::model::{BoardStore, ChatRole, Column, KanbanConfig, RunOutcome, Ticket, TraceKind};
 use freehand_adapters::NormalizedResponse;
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use uuid::Uuid;
 
 const MAX_EXEC_STEPS_PER_ITER: usize = 24;
 const MAX_REVIEW_STEPS: usize = 12;
@@ -308,6 +310,23 @@ pub async fn run_execution_agent(
     let comments_block = format_comments_block(&initial_ticket);
     let chat_block = format_chat_context_block(&initial_ticket);
 
+    // --- PRE-PLAN LONG-TERM MEMORY RECALL (global + workspace + ticket) ---
+    let recalled = store
+        .memory()
+        .recall_for_execution_async(initial_ticket.clone())
+        .await;
+    let memory_block = recalled.format_prompt_block();
+    if !recalled.is_empty() {
+        let _ = store.append_trace(
+            &ticket_id,
+            Some(&run_id),
+            0,
+            TraceKind::Memory,
+            recalled.summary_line(),
+            truncate_utf8(&memory_block, TRACE_PREVIEW_BYTES),
+        );
+    }
+
     for iter in 1..=cfg.max_iterations {
         if !store.is_run_active(&ticket_id, &run_id) {
             return;
@@ -317,6 +336,7 @@ pub async fn run_execution_agent(
         // --- PHASE 1: PLAN ---
         let plan_instructions = "You are a senior software engineering planning agent. \
             Produce a concise, concrete numbered execution plan to satisfy the objective and every acceptance criterion. \
+            Follow any recalled long-term memory lessons and workspace conventions. \
             If a prior gap analysis or human review comments are provided, explicitly address every single gap.";
         let plan_prompt = format!(
             "Ticket: {id}\n\
@@ -324,6 +344,7 @@ pub async fn run_execution_agent(
              Objective:\n{obj}\n\n\
              Task Description:\n{desc}\n\n\
              Acceptance Criteria:\n{ac}\n\n\
+             Long-Term Memory Recall:\n{mem}\n\n\
              Human / Review Comments:\n{comments}\n\n\
              Recent Ticket Chat:\n{chat}\n\n\
              Prior Gap Analysis:\n{gap}\n\n\
@@ -338,6 +359,7 @@ pub async fn run_execution_agent(
                 &initial_ticket.description
             },
             ac = initial_ticket.acceptance_criteria,
+            mem = memory_block,
             comments = comments_block,
             chat = chat_block,
             gap = prior_gap.as_deref().unwrap_or("None"),
@@ -393,6 +415,16 @@ pub async fn run_execution_agent(
             format!("Iteration {iter}/{}: Execution Plan", cfg.max_iterations),
             plan_text.clone(),
         );
+        store
+            .memory()
+            .record_episode_async(
+                ticket_id.clone(),
+                "execution_agent".into(),
+                "plan".into(),
+                format!("Iteration {iter} Execution Plan"),
+                plan_text.clone(),
+            )
+            .await;
 
         // --- PHASE 2: EXECUTE ---
         let transcript_path = log_dir.join(format!("iter_{iter}_transcript.json"));
@@ -407,6 +439,7 @@ pub async fn run_execution_agent(
              Objective: {obj}\n\
              Task Description: {desc}\n\
              Acceptance Criteria:\n{ac}\n\n\
+             Long-Term Memory Recall:\n{mem}\n\n\
              Human / Review Comments:\n{comments}\n\n\
              Recent Ticket Chat:\n{chat}\n\n\
              Execution Plan:\n{plan}\n\n\
@@ -415,6 +448,7 @@ pub async fn run_execution_agent(
             obj = initial_ticket.objective,
             desc = initial_ticket.description,
             ac = initial_ticket.acceptance_criteria,
+            mem = memory_block,
             comments = comments_block,
             chat = chat_block,
             plan = plan_text,
@@ -605,6 +639,16 @@ pub async fn run_execution_agent(
                 format!("Iteration {iter} Self-Review: PASS"),
                 verdict.summary.clone(),
             );
+            store
+                .memory()
+                .record_episode_async(
+                    ticket_id.clone(),
+                    "execution_agent".into(),
+                    "self_review_pass".into(),
+                    format!("Iteration {iter} Self-Review PASS"),
+                    format!("{}\nExecution Summary: {}", verdict.summary, exec_summary),
+                )
+                .await;
             let _ = store.complete_agent_run(
                 &ticket_id,
                 &run_id,
@@ -620,6 +664,15 @@ pub async fn run_execution_agent(
                     ),
                 },
             );
+            if let Some(updated) = store.get_ticket(&ticket_id) {
+                store
+                    .memory()
+                    .record_ticket_status_async(
+                        updated,
+                        format!("Execution passed self-review on iter {iter}"),
+                    )
+                    .await;
+            }
             return;
         }
 
@@ -638,6 +691,16 @@ pub async fn run_execution_agent(
             format!("Iteration {iter} Self-Review: FAIL (revising plan)"),
             gap_text.clone(),
         );
+        store
+            .memory()
+            .record_episode_async(
+                ticket_id.clone(),
+                "execution_agent".into(),
+                "gap_analysis".into(),
+                format!("Iteration {iter} Self-Review Gap Analysis"),
+                gap_text.clone(),
+            )
+            .await;
 
         if iter == cfg.max_iterations {
             let reason = format!(
@@ -656,6 +719,12 @@ pub async fn run_execution_agent(
                     summary_detail: format!("{reason}. Latest gap analysis:\n{gap_text}"),
                 },
             );
+            if let Some(blocked_ticket) = store.get_ticket(&ticket_id) {
+                store
+                    .memory()
+                    .record_blocker_async(blocked_ticket, reason)
+                    .await;
+            }
             return;
         }
     }
@@ -692,12 +761,29 @@ pub async fn run_review_agent(
     );
     let tools = freehand_engine::tool_specs("user", false);
 
+    let recalled = store
+        .memory()
+        .recall_for_execution_async(ticket.clone())
+        .await;
+    let memory_block = recalled.format_prompt_block();
+    if !recalled.is_empty() {
+        let _ = store.append_trace(
+            &ticket_id,
+            Some(&run_id),
+            ticket.current_iteration,
+            TraceKind::Memory,
+            format!("Review {}", recalled.summary_line()),
+            truncate_utf8(&memory_block, TRACE_PREVIEW_BYTES),
+        );
+    }
+
     let prompt = format!(
         "Ticket: {id}\n\
          Workspace: {ws}\n\
          Objective:\n{obj}\n\n\
          Task Description:\n{desc}\n\n\
          Acceptance Criteria:\n{ac}\n\n\
+         Long-Term Memory Recall (Global Standards & Ticket History):\n{mem}\n\n\
          Human / Prior Comments:\n{comments}\n\n\
          Latest Execution Plan:\n{plan}\n\n\
          Verify the workspace output and return the JSON review verdict.",
@@ -706,6 +792,7 @@ pub async fn run_review_agent(
         obj = ticket.objective,
         desc = ticket.description,
         ac = ticket.acceptance_criteria,
+        mem = memory_block,
         comments = format_comments_block(&ticket),
         plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
     );
@@ -822,6 +909,22 @@ pub async fn run_review_agent(
                 summary_detail: format!("Independent review passed: {}", verdict.summary),
             },
         );
+        store
+            .memory()
+            .record_episode_async(
+                ticket_id.clone(),
+                "review_agent".into(),
+                "review_pass".into(),
+                "Independent Review PASS".into(),
+                verdict.summary.clone(),
+            )
+            .await;
+        if let Some(updated) = store.get_ticket(&ticket_id) {
+            store
+                .memory()
+                .record_ticket_status_async(updated, "Independent review passed".into())
+                .await;
+        }
     } else {
         let gap = if verdict.gap_analysis.is_empty() {
             verdict.summary.clone()
@@ -911,10 +1014,16 @@ pub async fn run_chat_turn(
         r#"{"type":"input_image"}"#,
         false,
     );
+    let recalled = store
+        .memory()
+        .recall_for_execution_async(ticket.clone())
+        .await;
+    let memory_block = recalled.format_prompt_block();
+
     let instructions = format!(
         "{base_prompt}\n\n\
          You are the FreeHand Ticket Assistant chatting directly with the user inside Kanban ticket {id}.\n\
-         Answer based on the ticket's current state, conversation history, and workspace ({ws}).\n\
+         Answer based on the ticket's current state, conversation history, long-term memory, and workspace ({ws}).\n\
          Stay read-only when using the bash tool to inspect files, git status/diff, or run checks/tests, \
          unless the user explicitly asks you to modify files in chat.\n\
          Do NOT assume the ticket has moved columns. Respond in clear, concise Markdown.\n\n\
@@ -928,7 +1037,9 @@ pub async fn run_chat_turn(
          Latest Plan:\n{plan}\n\
          Latest Gap Analysis:\n{gap}\n\
          Review Comments:\n{comments}\n\
-         Recent Execution Trace:\n{trace}",
+         Recent Execution Trace:\n{trace}\n\n\
+         --- LONG-TERM MEMORY RECALL ---\n\
+         {mem}",
         id = ticket.id,
         ws = ticket.workspace_dir.display(),
         col = ticket.column.label(),
@@ -945,6 +1056,7 @@ pub async fn run_chat_turn(
         gap = ticket.latest_gap_analysis.as_deref().unwrap_or("(none)"),
         comments = format_comments_block(&ticket),
         trace = format_recent_trace_block(&ticket),
+        mem = memory_block,
     );
 
     let tools = freehand_engine::tool_specs("user", false);
@@ -1025,4 +1137,319 @@ pub async fn run_chat_turn(
         final_reply
     };
     let _ = store.append_chat_message(&ticket_id, ChatRole::Assistant, reply, tool_summary);
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ConsolidationExtraction {
+    #[serde(default)]
+    workspace_facts: Vec<String>,
+    #[serde(default)]
+    global_lessons: Vec<String>,
+    #[serde(default)]
+    workspace_lessons: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CommentDistillation {
+    #[serde(default)]
+    scope: String, // "global" | "workspace" | "ticket"
+    #[serde(default)]
+    lesson: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    supersedes_ids: Vec<String>,
+}
+
+fn parse_json_payload<T: for<'de> Deserialize<'de>>(raw: &str) -> Option<T> {
+    if let Ok(v) = serde_json::from_str::<T>(raw.trim()) {
+        return Some(v);
+    }
+    for segment in raw.split("```") {
+        let trimmed = segment.trim();
+        let candidate = trimmed
+            .strip_prefix("json")
+            .or_else(|| trimmed.strip_prefix("JSON"))
+            .unwrap_or(trimmed)
+            .trim();
+        if let Ok(v) = serde_json::from_str::<T>(candidate) {
+            return Some(v);
+        }
+    }
+    if let (Some(start), Some(end)) = (raw.find('{'), raw.rfind('}')) {
+        if end > start {
+            if let Ok(v) = serde_json::from_str::<T>(&raw[start..=end]) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// 6.5 Moving to `Done`: distills `ticket:{id}` traces into reusable `WorkspaceFact` and `Lesson` nodes
+/// in `workspace:{hash}` and `global`, linked via `LEARNED_FROM` and `APPLIES_TO` edges.
+pub async fn run_done_consolidation(
+    store: BoardStore,
+    client: Arc<dyn LlmClient>,
+    ticket_id: String,
+) {
+    let Some(ticket) = store.get_ticket(&ticket_id) else {
+        return;
+    };
+    let cfg = store.config();
+    let token = resolve_token(&store, &cfg);
+
+    let instructions = "You are a memory consolidation agent. Given a completed Kanban ticket's objective, plan, \
+        gap analyses, review comments, and recent trace, extract concise, reusable long-term knowledge.\n\
+        Respond with ONLY a JSON object:\n\
+        {\"workspace_facts\": [\"repo-specific paths, commands, or quirks\"], \
+         \"workspace_lessons\": [\"repo-specific coding or review rules\"], \
+         \"global_lessons\": [\"general user preferences or standards applicable to all projects\"]}.\n\
+        Keep each list to at most 3 high-signal items; use empty lists if nothing reusable was learned.";
+
+    let prompt = format!(
+        "Ticket: {id}\n\
+         Workspace: {ws}\n\
+         Objective: {obj}\n\
+         Description: {desc}\n\
+         Acceptance Criteria: {ac}\n\
+         Latest Plan:\n{plan}\n\
+         Latest Gap Analysis:\n{gap}\n\
+         Review Comments:\n{comments}\n\
+         Recent Trace:\n{trace}",
+        id = ticket.id,
+        ws = ticket.workspace_dir.display(),
+        obj = ticket.objective,
+        desc = ticket.description,
+        ac = ticket.acceptance_criteria,
+        plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
+        gap = ticket.latest_gap_analysis.as_deref().unwrap_or("(none)"),
+        comments = format_comments_block(&ticket),
+        trace = format_recent_trace_block(&ticket),
+    );
+    let items = vec![serde_json::json!({"role": "user", "content": prompt})];
+
+    let extracted = match client.invoke(&cfg, &token, instructions, &items, &[]).await {
+        Ok(resp) => {
+            let (raw, _) = extract_reply_and_tool_calls(&resp);
+            parse_json_payload::<ConsolidationExtraction>(&raw).unwrap_or_default()
+        }
+        Err(_) => ConsolidationExtraction::default(),
+    };
+
+    // Deterministic fallback if LLM returned nothing usable: promote human comments & summary
+    let mut ws_facts = extracted.workspace_facts;
+    let mut ws_lessons = extracted.workspace_lessons;
+    let global_lessons = extracted.global_lessons;
+    if ws_facts.is_empty() && ws_lessons.is_empty() && global_lessons.is_empty() {
+        for c in &ticket.comments {
+            if c.author == "human" && !c.body.trim().is_empty() {
+                ws_lessons.push(c.body.trim().to_string());
+            }
+        }
+        if ws_lessons.is_empty() {
+            ws_facts.push(format!(
+                "Completed ticket {} ({}): {}",
+                ticket.id,
+                ticket.objective,
+                truncate_utf8(&ticket.acceptance_criteria, 200)
+            ));
+        }
+    }
+
+    let mem = store.memory();
+    let ticket_clone = ticket.clone();
+    let (facts_written, lessons_written) = tokio::task::spawn_blocking(move || {
+        let wg = workspace_group(&ticket_clone.workspace_dir);
+        let mut f_count = 0usize;
+        let mut l_count = 0usize;
+        for fact in ws_facts.into_iter().take(5) {
+            if !fact.trim().is_empty()
+                && mem
+                    .record_workspace_fact(&ticket_clone.workspace_dir, &ticket_clone.id, &fact)
+                    .is_ok()
+            {
+                f_count += 1;
+            }
+        }
+        for lesson in ws_lessons.into_iter().take(5) {
+            if !lesson.trim().is_empty()
+                && mem
+                    .record_lesson(
+                        &wg,
+                        Some(&ticket_clone.workspace_dir),
+                        &ticket_clone.id,
+                        &lesson,
+                        "consolidated",
+                        &[],
+                    )
+                    .is_ok()
+            {
+                l_count += 1;
+            }
+        }
+        for lesson in global_lessons.into_iter().take(5) {
+            if !lesson.trim().is_empty()
+                && mem
+                    .record_lesson(
+                        GLOBAL_GROUP,
+                        Some(&ticket_clone.workspace_dir),
+                        &ticket_clone.id,
+                        &lesson,
+                        "consolidated",
+                        &[],
+                    )
+                    .is_ok()
+            {
+                l_count += 1;
+            }
+        }
+        let _ = mem.record_ticket_status(&ticket_clone, "Consolidated episodic memory on Done");
+        (f_count, l_count)
+    })
+    .await
+    .unwrap_or((0, 0));
+
+    let _ = store.append_trace(
+        &ticket_id,
+        None,
+        ticket.current_iteration,
+        TraceKind::Memory,
+        "Consolidated memory on Done",
+        format!(
+            "Stored {facts_written} workspace fact(s) and {lessons_written} lesson(s) in grit-core."
+        ),
+    );
+}
+
+/// 6.5 Human review comment distillation: extracts a reusable `Lesson` into `global` or `workspace:{hash}`
+/// and invalidates any contradicted older lesson edges via `SUPERSEDES` + `InvalidateEdge`.
+pub async fn run_human_comment_distillation(
+    store: BoardStore,
+    client: Arc<dyn LlmClient>,
+    ticket_id: String,
+    comment_body: String,
+) {
+    let Some(ticket) = store.get_ticket(&ticket_id) else {
+        return;
+    };
+    let trimmed = comment_body.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let wg = workspace_group(&ticket.workspace_dir);
+    let mem_for_list = store.memory();
+    let wg_clone = wg.clone();
+    let existing_lessons = tokio::task::spawn_blocking(move || {
+        let mut all = mem_for_list.list_active_lessons(GLOBAL_GROUP);
+        all.extend(mem_for_list.list_active_lessons(&wg_clone));
+        all
+    })
+    .await
+    .unwrap_or_default();
+
+    let existing_block = if existing_lessons.is_empty() {
+        "None".to_string()
+    } else {
+        existing_lessons
+            .iter()
+            .take(20)
+            .map(|l| format!("- id={} [{}]: {}", l.id, l.group_id, l.text))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let cfg = store.config();
+    let token = resolve_token(&store, &cfg);
+    let instructions = "You extract reusable engineering lessons from human review comments and detect contradictions.\n\
+        Respond with ONLY a JSON object:\n\
+        {\"scope\": \"global\"|\"workspace\"|\"ticket\", \"lesson\": \"concise reusable rule\", \"category\": \"style|quality|architecture|workflow\", \"supersedes_ids\": [\"uuid-of-contradicted-rule\"]}.\n\
+        Use \"global\" for preferences that apply to every project, \"workspace\" for repo-specific rules, or \"ticket\" if purely one-off.\n\
+        Include any existing lesson UUID in \"supersedes_ids\" ONLY if the new human comment contradicts or replaces that older rule.";
+
+    let prompt = format!(
+        "Ticket: {id} ({obj})\n\
+         Workspace: {ws}\n\
+         New Human Review Comment:\n{comment}\n\n\
+         Existing Active Lessons:\n{existing}",
+        id = ticket.id,
+        obj = ticket.objective,
+        ws = ticket.workspace_dir.display(),
+        comment = trimmed,
+        existing = existing_block,
+    );
+    let items = vec![serde_json::json!({"role": "user", "content": prompt})];
+
+    let distilled = match client.invoke(&cfg, &token, instructions, &items, &[]).await {
+        Ok(resp) => {
+            let (raw, _) = extract_reply_and_tool_calls(&resp);
+            parse_json_payload::<CommentDistillation>(&raw)
+        }
+        Err(_) => None,
+    };
+
+    let (scope_group, lesson_text, category, supersedes_ids) = match distilled {
+        Some(d) if !d.lesson.trim().is_empty() => {
+            let scope = match d.scope.trim().to_ascii_lowercase().as_str() {
+                "global" => GLOBAL_GROUP.to_string(),
+                "workspace" => wg.clone(),
+                _ => format!("ticket:{}", ticket.id),
+            };
+            let ids: Vec<Uuid> = d
+                .supersedes_ids
+                .iter()
+                .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+                .collect();
+            let cat = if d.category.trim().is_empty() {
+                "human_feedback".to_string()
+            } else {
+                d.category.trim().to_string()
+            };
+            (scope, d.lesson.trim().to_string(), cat, ids)
+        }
+        _ => {
+            // Deterministic fallback: persist human comment as a workspace-scoped lesson
+            (wg.clone(), trimmed, "human_feedback".to_string(), Vec::new())
+        }
+    };
+
+    let mem = store.memory();
+    let scope_for_trace = scope_group.clone();
+    let lesson_for_trace = lesson_text.clone();
+    let superseded_count = supersedes_ids.len();
+    let ws_dir = ticket.workspace_dir.clone();
+    let tid = ticket.id.clone();
+
+    let saved = tokio::task::spawn_blocking(move || {
+        mem.record_lesson(
+            &scope_group,
+            Some(&ws_dir),
+            &tid,
+            &lesson_text,
+            &category,
+            &supersedes_ids,
+        )
+        .is_ok()
+    })
+    .await
+    .unwrap_or(false);
+
+    if saved {
+        let detail = if superseded_count > 0 {
+            format!(
+                "Saved lesson in `{scope_for_trace}` (superseded {superseded_count} older rule(s)): {lesson_for_trace}"
+            )
+        } else {
+            format!("Saved lesson in `{scope_for_trace}`: {lesson_for_trace}")
+        };
+        let _ = store.append_trace(
+            &ticket_id,
+            None,
+            ticket.current_iteration,
+            TraceKind::Memory,
+            "Lesson extracted from human comment",
+            detail,
+        );
+    }
 }

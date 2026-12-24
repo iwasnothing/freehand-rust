@@ -1,4 +1,7 @@
-use crate::agent::{run_chat_turn, run_execution_agent, run_review_agent, LlmClient};
+use crate::agent::{
+    run_chat_turn, run_done_consolidation, run_execution_agent, run_human_comment_distillation,
+    run_review_agent, LlmClient,
+};
 use crate::model::{now_ms, BoardStore, ChatRole, Column};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,11 +22,23 @@ struct ActiveWorker {
     handle: JoinHandle<()>,
 }
 
+#[derive(Debug, Clone)]
+pub enum MemoryJob {
+    ConsolidateDone {
+        ticket_id: String,
+    },
+    DistillHumanComment {
+        ticket_id: String,
+        comment_body: String,
+    },
+}
+
 #[derive(Clone)]
 pub struct ScrumMasterHandle {
     wake: Arc<Notify>,
     cancel_tx: mpsc::UnboundedSender<String>,
     chat_tx: mpsc::UnboundedSender<(String, String)>,
+    memory_tx: mpsc::UnboundedSender<MemoryJob>,
     shutdown: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
 }
@@ -43,6 +58,21 @@ impl ScrumMasterHandle {
         self.wake.notify_one();
     }
 
+    pub fn consolidate_done(&self, ticket_id: &str) {
+        let _ = self.memory_tx.send(MemoryJob::ConsolidateDone {
+            ticket_id: ticket_id.to_string(),
+        });
+        self.wake.notify_one();
+    }
+
+    pub fn distill_human_comment(&self, ticket_id: &str, comment_body: String) {
+        let _ = self.memory_tx.send(MemoryJob::DistillHumanComment {
+            ticket_id: ticket_id.to_string(),
+            comment_body,
+        });
+        self.wake.notify_one();
+    }
+
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.wake.notify_one();
@@ -58,9 +88,11 @@ pub struct ScrumMaster {
     client: Arc<dyn LlmClient>,
     workers: HashMap<String, ActiveWorker>,
     chat_workers: HashMap<String, JoinHandle<()>>,
+    memory_workers: Vec<JoinHandle<()>>,
     wake: Arc<Notify>,
     cancel_rx: mpsc::UnboundedReceiver<String>,
     chat_rx: mpsc::UnboundedReceiver<(String, String)>,
+    memory_rx: mpsc::UnboundedReceiver<MemoryJob>,
     shutdown: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
     override_interval: Option<Duration>,
@@ -71,12 +103,14 @@ impl ScrumMaster {
         let wake = Arc::new(Notify::new());
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
         let (chat_tx, chat_rx) = mpsc::unbounded_channel();
+        let (memory_tx, memory_rx) = mpsc::unbounded_channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let handle = ScrumMasterHandle {
             wake: wake.clone(),
             cancel_tx,
             chat_tx,
+            memory_tx,
             shutdown: shutdown.clone(),
             active_workers: active_workers.clone(),
         };
@@ -85,9 +119,11 @@ impl ScrumMaster {
             client,
             workers: HashMap::new(),
             chat_workers: HashMap::new(),
+            memory_workers: Vec::new(),
             wake,
             cancel_rx,
             chat_rx,
+            memory_rx,
             shutdown,
             active_workers,
             override_interval: None,
@@ -122,6 +158,9 @@ impl ScrumMaster {
             worker.handle.abort();
         }
         for (_, handle) in self.chat_workers.drain() {
+            handle.abort();
+        }
+        for handle in self.memory_workers.drain(..) {
             handle.abort();
         }
         self.active_workers.store(0, Ordering::Release);
@@ -163,6 +202,28 @@ impl ScrumMaster {
                 ));
                 self.chat_workers.insert(ticket_id, handle);
             }
+        }
+
+        // 1c. Prune finished background memory distillation jobs and dispatch new ones.
+        self.memory_workers.retain(|h| !h.is_finished());
+        while let Ok(job) = self.memory_rx.try_recv() {
+            let store = self.store.clone();
+            let client = self.client.clone();
+            let handle = match job {
+                MemoryJob::ConsolidateDone { ticket_id } => {
+                    tokio::spawn(run_done_consolidation(store, client, ticket_id))
+                }
+                MemoryJob::DistillHumanComment {
+                    ticket_id,
+                    comment_body,
+                } => tokio::spawn(run_human_comment_distillation(
+                    store,
+                    client,
+                    ticket_id,
+                    comment_body,
+                )),
+            };
+            self.memory_workers.push(handle);
         }
 
         // 2. Prune finished worker handles.

@@ -770,3 +770,245 @@ async fn ticket_chat_preserves_column_and_uses_history_and_workspace() {
     assert_eq!(calls[2][1]["role"], "assistant");
     assert_eq!(calls[2][2]["role"], "user");
 }
+
+#[tokio::test]
+async fn done_consolidation_enables_cross_ticket_workspace_and_global_recall() {
+    use freehand_gui::memory::{
+        ExplorerScopeFilter, ExplorerTypeFilter, MemoryExplorerFilter, GLOBAL_GROUP,
+    };
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let t1 = store
+        .create_ticket(NewTicketInput {
+            objective: "Set up build script".into(),
+            description: "Add verification target".into(),
+            acceptance_criteria: "Build passes".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+
+    // Move t1 directly to Done and trigger consolidation with scripted distillation JSON
+    store.move_ticket_manual(&t1.id, Column::Done).unwrap();
+
+    let llm = ScriptedLlm::new(vec![
+        // 1. Done consolidation response for t1
+        text_response(
+            r#"{"workspace_facts": ["Project uses Makefile target `make check-all`"], "workspace_lessons": ["Always verify Cargo.lock stays clean"], "global_lessons": ["Always include a concise verification summary"]}"#,
+        ),
+        // 2. Ticket 2 Execution (Plan -> Exec -> Self-Review PASS) + Review PASS
+        text_response("Plan 2 using recalled memory"),
+        text_response("Exec 2"),
+        text_response(r#"{"passed": true, "summary": "Self pass", "gap_analysis": ""}"#),
+        text_response(r#"{"passed": true, "summary": "Review pass", "gap_analysis": ""}"#),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm.clone());
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+
+    handle.consolidate_done(&t1.id);
+
+    // Wait until consolidation trace is logged on t1
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(t) = store.get_ticket(&t1.id) {
+            if t.trace
+                .iter()
+                .any(|e| e.kind == TraceKind::Memory && e.title.contains("Consolidated"))
+            {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Done consolidation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Create Ticket 2 in the SAME workspace and verify it recalls Ticket 1's consolidated memory!
+    let t2 = store
+        .create_ticket(NewTicketInput {
+            objective: "Add new CLI flag".into(),
+            description: "Extend build and CLI".into(),
+            acceptance_criteria: "Flag works and passes build".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+    handle.wake();
+
+    wait_for_column(&store, &t2.id, Column::HumanReview, Duration::from_secs(5)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let prompts = llm.recorded_prompts();
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("make check-all") && p.contains("concise verification summary")),
+        "expected Ticket 2 prompts to recall consolidated workspace fact and global lesson; prompts={prompts:?}"
+    );
+
+    // Verify Global Memory Explorer sees the consolidated items
+    let explorer_res = store.memory().explore_memory(&MemoryExplorerFilter {
+        query: "check-all".into(),
+        scope: ExplorerScopeFilter::Workspaces,
+        item_type: ExplorerTypeFilter::WorkspaceFacts,
+        ..Default::default()
+    });
+    assert!(
+        explorer_res
+            .items
+            .iter()
+            .any(|i| i.content.contains("make check-all")),
+        "expected Global Memory Explorer search to find workspace fact"
+    );
+    assert!(
+        !store.memory().list_active_lessons(GLOBAL_GROUP).is_empty(),
+        "expected global lesson to be persisted"
+    );
+}
+
+#[tokio::test]
+async fn human_comment_distillation_extracts_and_supersedes_lessons() {
+    use freehand_gui::memory::{
+        ExplorerScopeFilter, ExplorerTypeFilter, MemoryExplorerFilter, GLOBAL_GROUP,
+    };
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Format docs".into(),
+            description: "Generate documentation".into(),
+            acceptance_criteria: "Docs generated".into(),
+            workspace_dir: ws,
+        })
+        .unwrap();
+    store
+        .move_ticket_manual(&ticket.id, Column::HumanReview)
+        .unwrap();
+
+    // Seed an initial active global lesson
+    let old_lesson_id = store
+        .memory()
+        .record_lesson(
+            GLOBAL_GROUP,
+            None,
+            &ticket.id,
+            "Write documentation in plain text",
+            "style",
+            &[],
+        )
+        .unwrap();
+
+    let llm = ScriptedLlm::new(vec![text_response(&format!(
+        r#"{{"scope": "global", "lesson": "Always write documentation in GitHub-Flavored Markdown", "category": "style", "supersedes_ids": ["{old_lesson_id}"]}}"#
+    ))]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+
+    handle.distill_human_comment(
+        &ticket.id,
+        "Actually switch all docs to GitHub-Flavored Markdown instead of plain text.".into(),
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(t) = store.get_ticket(&ticket.id) {
+            if t.trace
+                .iter()
+                .any(|e| e.kind == TraceKind::Memory && e.title.contains("Lesson extracted"))
+            {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for human comment distillation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    // Active global lessons should now contain ONLY the new Markdown rule
+    let active = store.memory().list_active_lessons(GLOBAL_GROUP);
+    assert_eq!(active.len(), 1);
+    assert!(active[0].text.contains("GitHub-Flavored Markdown"));
+
+    // Including superseded in explorer shows both the new rule and the invalidated old rule
+    let all_global = store.memory().explore_memory(&MemoryExplorerFilter {
+        scope: ExplorerScopeFilter::Global,
+        item_type: ExplorerTypeFilter::Lessons,
+        include_superseded: true,
+        ..Default::default()
+    });
+    assert_eq!(all_global.stats.active_lessons, 1);
+    assert_eq!(all_global.stats.superseded_lessons, 1);
+}
+
+#[tokio::test]
+async fn orphan_recovery_recalls_prior_ticket_episodes_across_restart() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let ticket_id = {
+        let store = BoardStore::open(tmp.path()).unwrap();
+        let ticket = store
+            .create_ticket(NewTicketInput {
+                objective: "Resume interrupted migration".into(),
+                description: "Migrate data".into(),
+                acceptance_criteria: "Migration complete".into(),
+                workspace_dir: ws,
+            })
+            .unwrap();
+        store
+            .move_ticket_manual(&ticket.id, Column::InProgress)
+            .unwrap();
+        store
+            .memory()
+            .record_episode(
+                &ticket.id,
+                "execution_agent",
+                "gap_analysis",
+                "Pre-crash gap",
+                "Remember to preserve column_v2 index during migration",
+            )
+            .unwrap();
+        ticket.id
+    };
+
+    // Simulate full app restart by reopening BoardStore (and grit-core memory.db) from disk
+    let reopened = BoardStore::open(tmp.path()).unwrap();
+    let llm = ScriptedLlm::new(vec![
+        text_response("Resumed plan preserving column_v2 index"),
+        text_response("Migration done"),
+        text_response(r#"{"passed": true, "summary": "Self pass", "gap_analysis": ""}"#),
+        text_response(r#"{"passed": true, "summary": "Review pass", "gap_analysis": ""}"#),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(reopened.clone(), llm.clone());
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+
+    wait_for_column(&reopened, &ticket_id, Column::HumanReview, Duration::from_secs(5)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let prompts = llm.recorded_prompts();
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("preserve column_v2 index")),
+        "expected recovered execution agent to recall pre-crash episode from grit-core"
+    );
+}
