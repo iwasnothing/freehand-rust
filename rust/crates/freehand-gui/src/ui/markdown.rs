@@ -111,11 +111,7 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
         if trimmed.starts_with('>') {
             let mut quote_lines = Vec::new();
             while i < lines.len() && lines[i].trim().starts_with('>') {
-                let q = lines[i]
-                    .trim()
-                    .strip_prefix('>')
-                    .unwrap_or("")
-                    .trim_start();
+                let q = lines[i].trim().strip_prefix('>').unwrap_or("").trim_start();
                 quote_lines.push(q.to_string());
                 i += 1;
             }
@@ -211,7 +207,10 @@ fn parse_heading(trimmed: &str) -> Option<(u8, &str)> {
 }
 
 fn parse_bullet_item(line: &str) -> Option<(usize, &str)> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let leading_spaces = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
     let rest = &line[leading_spaces..];
     for prefix in ["- ", "* ", "+ "] {
         if let Some(after) = rest.strip_prefix(prefix) {
@@ -222,7 +221,10 @@ fn parse_bullet_item(line: &str) -> Option<(usize, &str)> {
 }
 
 fn parse_numbered_item(line: &str) -> Option<(usize, &str, &str)> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let leading_spaces = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
     let rest = &line[leading_spaces..];
     let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 || digits > 4 {
@@ -742,8 +744,9 @@ fn main() {}
 
     #[test]
     fn inline_parsing_strips_raw_tags_and_builds_sorted_highlights() {
-        let (plain, highlights) =
-            parse_inline_styled("Run **bold** and `code` with [docs](https://example.com) and ~~old~~.");
+        let (plain, highlights) = parse_inline_styled(
+            "Run **bold** and `code` with [docs](https://example.com) and ~~old~~.",
+        );
         assert_eq!(plain, "Run bold and code with docs and old.");
         assert_eq!(highlights.len(), 4);
         assert_eq!(&plain[highlights[0].0.clone()], "bold");

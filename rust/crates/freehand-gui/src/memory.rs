@@ -23,7 +23,8 @@ pub const REL_BLOCKED_BY: &str = "BLOCKED_BY";
 
 /// Computes the deterministic workspace namespace `workspace:{16-hex}`.
 pub fn workspace_group(workspace_dir: &Path) -> String {
-    let canonical = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let canonical =
+        std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     let normalized = canonical.to_string_lossy();
     let mut hasher = Sha256::new();
     hasher.update(normalized.as_bytes());
@@ -97,7 +98,14 @@ impl RecalledMemory {
             let lines: Vec<String> = self
                 .global_items
                 .iter()
-                .map(|m| format!("- [{}] {}: {}", m.kind, m.title, truncate_str(&m.content, 360)))
+                .map(|m| {
+                    format!(
+                        "- [{}] {}: {}",
+                        m.kind,
+                        m.title,
+                        truncate_str(&m.content, 360)
+                    )
+                })
                 .collect();
             sections.push(format!("### Global Rules & Lessons\n{}", lines.join("\n")));
         }
@@ -105,7 +113,14 @@ impl RecalledMemory {
             let lines: Vec<String> = self
                 .workspace_items
                 .iter()
-                .map(|m| format!("- [{}] {}: {}", m.kind, m.title, truncate_str(&m.content, 360)))
+                .map(|m| {
+                    format!(
+                        "- [{}] {}: {}",
+                        m.kind,
+                        m.title,
+                        truncate_str(&m.content, 360)
+                    )
+                })
                 .collect();
             sections.push(format!("### Workspace Knowledge\n{}", lines.join("\n")));
         }
@@ -113,7 +128,14 @@ impl RecalledMemory {
             let lines: Vec<String> = self
                 .ticket_items
                 .iter()
-                .map(|m| format!("- [{}] {}: {}", m.kind, m.title, truncate_str(&m.content, 360)))
+                .map(|m| {
+                    format!(
+                        "- [{}] {}: {}",
+                        m.kind,
+                        m.title,
+                        truncate_str(&m.content, 360)
+                    )
+                })
                 .collect();
             sections.push(format!("### Ticket Episodic History\n{}", lines.join("\n")));
         }
@@ -269,12 +291,18 @@ impl ExplorerTypeFilter {
     pub fn matches_item(self, kind: &MemoryItemKind) -> bool {
         match self {
             ExplorerTypeFilter::All => true,
-            ExplorerTypeFilter::Lessons => matches!(kind, MemoryItemKind::Node(k) if k == KIND_LESSON),
+            ExplorerTypeFilter::Lessons => {
+                matches!(kind, MemoryItemKind::Node(k) if k == KIND_LESSON)
+            }
             ExplorerTypeFilter::WorkspaceFacts => {
                 matches!(kind, MemoryItemKind::Node(k) if k == KIND_WORKSPACE_FACT)
             }
-            ExplorerTypeFilter::Tickets => matches!(kind, MemoryItemKind::Node(k) if k == KIND_TICKET),
-            ExplorerTypeFilter::Blockers => matches!(kind, MemoryItemKind::Node(k) if k == KIND_BLOCKER),
+            ExplorerTypeFilter::Tickets => {
+                matches!(kind, MemoryItemKind::Node(k) if k == KIND_TICKET)
+            }
+            ExplorerTypeFilter::Blockers => {
+                matches!(kind, MemoryItemKind::Node(k) if k == KIND_BLOCKER)
+            }
             ExplorerTypeFilter::Episodes => matches!(kind, MemoryItemKind::Episode(_)),
         }
     }
@@ -356,7 +384,13 @@ impl MemoryStore {
             return;
         }
         let cache_key = format!("reg:{group_id}");
-        if self.inner.key_cache.lock().unwrap().contains_key(&cache_key) {
+        if self
+            .inner
+            .key_cache
+            .lock()
+            .unwrap()
+            .contains_key(&cache_key)
+        {
             return;
         }
         if let Ok(nodes) = self.inner.grit.nodes_in_group(GLOBAL_GROUP) {
@@ -390,7 +424,14 @@ impl MemoryStore {
 
     fn ensure_global_anchor(&self) -> Result<Uuid> {
         let cache_key = "anchor:global".to_string();
-        if let Some(id) = self.inner.key_cache.lock().unwrap().get(&cache_key).copied() {
+        if let Some(id) = self
+            .inner
+            .key_cache
+            .lock()
+            .unwrap()
+            .get(&cache_key)
+            .copied()
+        {
             return Ok(id);
         }
         if let Ok(nodes) = self.inner.grit.nodes_in_group(GLOBAL_GROUP) {
@@ -422,7 +463,11 @@ impl MemoryStore {
         Ok(id)
     }
 
-    fn ensure_workspace_anchor(&self, ws_group: &str, workspace_dir: Option<&Path>) -> Result<Uuid> {
+    fn ensure_workspace_anchor(
+        &self,
+        ws_group: &str,
+        workspace_dir: Option<&Path>,
+    ) -> Result<Uuid> {
         let label = workspace_dir
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
@@ -433,7 +478,14 @@ impl MemoryStore {
         self.ensure_scope_registered(ws_group, &format!("Workspace: {label}"));
 
         let cache_key = format!("anchor:{ws_group}");
-        if let Some(id) = self.inner.key_cache.lock().unwrap().get(&cache_key).copied() {
+        if let Some(id) = self
+            .inner
+            .key_cache
+            .lock()
+            .unwrap()
+            .get(&cache_key)
+            .copied()
+        {
             return Ok(id);
         }
         if let Ok(nodes) = self.inner.grit.nodes_in_group(ws_group) {
@@ -470,7 +522,14 @@ impl MemoryStore {
 
     fn find_ticket_node_id(&self, ticket_id: &str) -> Option<Uuid> {
         let cache_key = format!("ticket:{ticket_id}");
-        if let Some(id) = self.inner.key_cache.lock().unwrap().get(&cache_key).copied() {
+        if let Some(id) = self
+            .inner
+            .key_cache
+            .lock()
+            .unwrap()
+            .get(&cache_key)
+            .copied()
+        {
             return Some(id);
         }
         let tg = ticket_group(ticket_id);
@@ -642,7 +701,12 @@ impl MemoryStore {
                     id: ep_id,
                     source: "status_transition".into(),
                     kind: "status_change".into(),
-                    content: format!("Ticket {} -> {}: {}", ticket.id, ticket.column.label(), note),
+                    content: format!(
+                        "Ticket {} -> {}: {}",
+                        ticket.id,
+                        ticket.column.label(),
+                        note
+                    ),
                     occurred_at: now_ts(),
                     group_id: tg,
                     metadata: Some(
@@ -748,8 +812,10 @@ impl MemoryStore {
             self.ensure_workspace_anchor(scope_group, workspace_dir)?
         } else {
             self.ensure_scope_registered(scope_group, &format!("Ticket: {ticket_id}"));
-            self.find_ticket_node_id(ticket_id)
-                .unwrap_or_else(|| self.ensure_global_anchor().unwrap_or_else(|_| self.inner.grit.new_id()))
+            self.find_ticket_node_id(ticket_id).unwrap_or_else(|| {
+                self.ensure_global_anchor()
+                    .unwrap_or_else(|_| self.inner.grit.new_id())
+            })
         };
 
         let ts = now_ts();
@@ -816,7 +882,8 @@ impl MemoryStore {
 
             if let Ok(history) = self.inner.grit.node_history(old_id) {
                 for edge in history.edges {
-                    if edge.src == old_id && edge.rel == REL_APPLIES_TO && edge.invalid_at.is_none() {
+                    if edge.src == old_id && edge.rel == REL_APPLIES_TO && edge.invalid_at.is_none()
+                    {
                         batch.push(WriteItem::Op(GraphOp::InvalidateEdge {
                             edge_id: edge.id,
                             invalid_at: ts,
@@ -949,10 +1016,7 @@ impl MemoryStore {
         if has_active {
             (true, None)
         } else {
-            let latest_invalid = applies_edges
-                .iter()
-                .filter_map(|e| e.invalid_at)
-                .max();
+            let latest_invalid = applies_edges.iter().filter_map(|e| e.invalid_at).max();
             (false, latest_invalid)
         }
     }
@@ -1263,7 +1327,11 @@ impl MemoryStore {
     }
 
     /// Queries per-ticket memory across `ticket:{id}`, `workspace:{hash}`, and `global` for the Detail Panel UI.
-    pub fn query_ticket_memory(&self, ticket: &Ticket, query_text: Option<&str>) -> TicketMemoryView {
+    pub fn query_ticket_memory(
+        &self,
+        ticket: &Ticket,
+        query_text: Option<&str>,
+    ) -> TicketMemoryView {
         let tg = ticket_group(&ticket.id);
         let wg = workspace_group(&ticket.workspace_dir);
         let q = query_text.unwrap_or("").trim().to_lowercase();
@@ -1431,11 +1499,11 @@ impl MemoryStore {
         if !trimmed_q.is_empty() {
             // Use grit-core's native BM25 + trigram + graph expansion search!
             for gid in &matching_groups {
-                if let Ok(hits) = self.inner.grit.search(
-                    Query::text(trimmed_q)
-                        .group(gid)
-                        .budget(Budget::items(40)),
-                ) {
+                if let Ok(hits) = self
+                    .inner
+                    .grit
+                    .search(Query::text(trimmed_q).group(gid).budget(Budget::items(40)))
+                {
                     for hit in hits {
                         match hit.target {
                             SearchTarget::Node(n) => {
@@ -1645,7 +1713,12 @@ fn format_attrs_preview(attrs: &serde_json::Value) -> Option<String> {
     }
     let parts: Vec<String> = obj
         .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "description" | "acceptance_criteria" | "objective"))
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "description" | "acceptance_criteria" | "objective"
+            )
+        })
         .map(|(k, v)| match v.as_str() {
             Some(s) => format!("{k}: {}", truncate_str(s, 64)),
             None => format!("{k}: {v}"),

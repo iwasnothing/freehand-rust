@@ -186,14 +186,27 @@ pub mod providers {
                     Some(other) => other.to_string(),
                     None => "{}".to_string(),
                 };
-                let tc = serde_json::json!({
-                    "id": call_id,
-                    "type": "function",
-                    "function": {
+                let mut tc_map = serde_json::Map::new();
+                tc_map.insert("id".into(), Value::String(call_id.to_string()));
+                tc_map.insert("type".into(), Value::String("function".into()));
+                tc_map.insert(
+                    "function".into(),
+                    serde_json::json!({
                         "name": name,
                         "arguments": arguments,
+                    }),
+                );
+                // Replay vendor tool-call fields (e.g. Gemini `extra_content.google.thought_signature`).
+                if let Some(item_obj) = item.as_object() {
+                    for (k, v) in item_obj {
+                        if !matches!(k.as_str(), "type" | "call_id" | "name" | "arguments")
+                            && !v.is_null()
+                        {
+                            tc_map.insert(k.clone(), v.clone());
+                        }
                     }
-                });
+                }
+                let tc = Value::Object(tc_map);
                 let appended = messages.last_mut().is_some_and(|last| {
                     if last.get("role").and_then(Value::as_str) == Some("assistant") {
                         if let Some(obj) = last.as_object_mut() {
@@ -237,10 +250,26 @@ pub mod providers {
                     .get("content")
                     .map(extract_message_text)
                     .unwrap_or_default();
-                messages.push(serde_json::json!({
-                    "role": "assistant",
-                    "content": text,
-                }));
+                let mut msg_map = serde_json::Map::new();
+                msg_map.insert("role".into(), Value::String("assistant".into()));
+                msg_map.insert(
+                    "content".into(),
+                    if text.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(text)
+                    },
+                );
+                if let Some(item_obj) = item.as_object() {
+                    for k in ["reasoning_content", "reasoning_details", "extra_content"] {
+                        if let Some(v) = item_obj.get(k) {
+                            if !v.is_null() {
+                                msg_map.insert(k.into(), v.clone());
+                            }
+                        }
+                    }
+                }
+                messages.push(Value::Object(msg_map));
             } else if let Some(role) = item.get("role").and_then(Value::as_str) {
                 let chat_role = if role == "developer" { "user" } else { role };
                 let content = item
@@ -386,14 +415,32 @@ pub mod providers {
         let msg = &v["choices"][0]["message"];
 
         let mut normalized_output: Vec<Value> = Vec::new();
-        if let Some(content) = msg.get("content").and_then(Value::as_str) {
-            if !content.is_empty() {
-                normalized_output.push(serde_json::json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": content}],
-                }));
+        let content_str = msg.get("content").and_then(Value::as_str).unwrap_or("");
+        let has_msg_extras = msg.as_object().is_some_and(|obj| {
+            ["reasoning_content", "reasoning_details", "extra_content"]
+                .iter()
+                .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+        });
+        if !content_str.is_empty() || has_msg_extras {
+            let mut msg_item = serde_json::Map::new();
+            msg_item.insert("type".into(), Value::String("message".into()));
+            msg_item.insert("role".into(), Value::String("assistant".into()));
+            let parts = if content_str.is_empty() {
+                Vec::new()
+            } else {
+                vec![serde_json::json!({"type": "output_text", "text": content_str})]
+            };
+            msg_item.insert("content".into(), Value::Array(parts));
+            if let Some(obj) = msg.as_object() {
+                for k in ["reasoning_content", "reasoning_details", "extra_content"] {
+                    if let Some(v) = obj.get(k) {
+                        if !v.is_null() {
+                            msg_item.insert(k.into(), v.clone());
+                        }
+                    }
+                }
             }
+            normalized_output.push(Value::Object(msg_item));
         }
         if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
             for (idx, tc) in tool_calls.iter().enumerate() {
@@ -409,12 +456,22 @@ pub mod providers {
                     Some(other) => other.to_string(),
                     None => "{}".to_string(),
                 };
-                normalized_output.push(serde_json::json!({
-                    "type": "function_call",
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": arguments,
-                }));
+                let mut fc = serde_json::Map::new();
+                fc.insert("type".into(), Value::String("function_call".into()));
+                fc.insert("call_id".into(), Value::String(call_id));
+                fc.insert("name".into(), Value::String(name.to_string()));
+                fc.insert("arguments".into(), Value::String(arguments));
+                // Keep vendor tool-call fields (e.g. Gemini `extra_content.google.thought_signature`).
+                if let Some(tc_obj) = tc.as_object() {
+                    for (k, v) in tc_obj {
+                        if !matches!(k.as_str(), "index" | "id" | "type" | "function")
+                            && !v.is_null()
+                        {
+                            fc.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                normalized_output.push(Value::Object(fc));
             }
         }
 

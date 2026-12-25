@@ -195,3 +195,68 @@ fn tc_03_010_html_preview_sandbox_checks() {
     .unwrap();
     assert!(csp.starts_with(fx["required_csp_prefix"].as_str().unwrap()));
 }
+
+/// TC-03-012 (Covers REQ-03-002: preserve Gemini extra_content.google.thought_signature and reasoning_content across Chat tool-call round-trips)
+#[tokio::test]
+async fn tc_03_012_chat_preserves_gemini_thought_signature_and_reasoning_roundtrip() {
+    let gemini_resp = serde_json::json!({
+        "id": "chatcmpl_gem_1",
+        "model": "gemini-helium",
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "Let me create the file.",
+                "tool_calls": [{
+                    "id": "call_gem_1",
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "arguments": "{\"command\":\"echo hi > hello.txt\"}"
+                    },
+                    "extra_content": {
+                        "google": {
+                            "thought_signature": "sig_gemini_opaque_xyz"
+                        }
+                    }
+                }]
+            }
+        }],
+        "usage": {"prompt_tokens": 42, "completion_tokens": 12}
+    });
+
+    let srv =
+        MockHttpServer::start_single_response(200, "application/json", gemini_resp.to_string())
+            .await;
+    let resp = providers::send_chat(&srv.addr, "<FAKE_TOKEN>", &serde_json::json!({}))
+        .await
+        .unwrap();
+
+    let mut items = vec![serde_json::json!({"role": "user", "content": "create hello.txt"})];
+    for item in resp.output.as_array().unwrap() {
+        items.push(item.clone());
+    }
+    items.push(serde_json::json!({
+        "type": "function_call_output",
+        "call_id": "call_gem_1",
+        "output": "[exit 0, 0.1s]"
+    }));
+
+    let req = providers::build_chat_request("gemini-helium", "sys", &items, &[]);
+    let messages = req["messages"].as_array().unwrap();
+    let assistant_msg = messages
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant message present");
+    assert_eq!(
+        assistant_msg["reasoning_content"],
+        "Let me create the file."
+    );
+    let tc = &assistant_msg["tool_calls"][0];
+    assert_eq!(tc["id"], "call_gem_1");
+    assert_eq!(
+        tc["extra_content"]["google"]["thought_signature"],
+        "sig_gemini_opaque_xyz"
+    );
+}

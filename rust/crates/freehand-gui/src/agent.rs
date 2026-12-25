@@ -990,11 +990,7 @@ impl Drop for ChatBusyGuard {
 
 /// Runs a single conversational turn inside a ticket without changing its Kanban column.
 /// Grounded in the ticket's current state, conversation history, and workspace directory.
-pub async fn run_chat_turn(
-    store: BoardStore,
-    client: Arc<dyn LlmClient>,
-    ticket_id: String,
-) {
+pub async fn run_chat_turn(store: BoardStore, client: Arc<dyn LlmClient>, ticket_id: String) {
     let _guard = ChatBusyGuard {
         store: store.clone(),
         ticket_id: ticket_id.clone(),
@@ -1117,9 +1113,13 @@ pub async fn run_chat_turn(
 
         for (idx, (call_id, cmd, timeout_s)) in tool_calls.into_iter().enumerate() {
             let out_file = log_dir.join(format!("chat_s{step}_c{}.txt", idx + 1));
-            let output =
-                run_bash_async(ticket.workspace_dir.clone(), cmd.clone(), timeout_s, out_file)
-                    .await;
+            let output = run_bash_async(
+                ticket.workspace_dir.clone(),
+                cmd.clone(),
+                timeout_s,
+                out_file,
+            )
+            .await;
             let short_cmd = truncate_utf8(cmd.trim(), 100).replace('\n', " ");
             let short_out = truncate_utf8(output.trim(), 160).replace('\n', " ");
             tool_summary.push(format!("`{short_cmd}` -> {short_out}"));
@@ -1410,7 +1410,12 @@ pub async fn run_human_comment_distillation(
         }
         _ => {
             // Deterministic fallback: persist human comment as a workspace-scoped lesson
-            (wg.clone(), trimmed, "human_feedback".to_string(), Vec::new())
+            (
+                wg.clone(),
+                trimmed,
+                "human_feedback".to_string(),
+                Vec::new(),
+            )
         }
     };
 

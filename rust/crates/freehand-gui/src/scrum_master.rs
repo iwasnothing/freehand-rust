@@ -299,12 +299,15 @@ impl ScrumMaster {
                     )
                     .unwrap_or(false)
                 {
-                    let handle = tokio::spawn(run_execution_agent(
-                        self.store.clone(),
-                        self.client.clone(),
-                        ticket.id.clone(),
-                        run_id.clone(),
-                    ));
+                    let store = self.store.clone();
+                    let client = self.client.clone();
+                    let tid = ticket.id.clone();
+                    let rid = run_id.clone();
+                    let wake = self.wake.clone();
+                    let handle = tokio::spawn(async move {
+                        let _guard = WakeOnDrop(wake);
+                        run_execution_agent(store, client, tid, rid).await;
+                    });
                     self.workers.insert(
                         ticket.id.clone(),
                         ActiveWorker {
@@ -333,12 +336,15 @@ impl ScrumMaster {
                     )
                     .unwrap_or(false)
                 {
-                    let handle = tokio::spawn(run_review_agent(
-                        self.store.clone(),
-                        self.client.clone(),
-                        ticket.id.clone(),
-                        run_id.clone(),
-                    ));
+                    let store = self.store.clone();
+                    let client = self.client.clone();
+                    let tid = ticket.id.clone();
+                    let rid = run_id.clone();
+                    let wake = self.wake.clone();
+                    let handle = tokio::spawn(async move {
+                        let _guard = WakeOnDrop(wake);
+                        run_review_agent(store, client, tid, rid).await;
+                    });
                     self.workers.insert(
                         ticket.id.clone(),
                         ActiveWorker {
@@ -369,12 +375,15 @@ impl ScrumMaster {
                     )
                     .unwrap_or(false)
                 {
-                    let handle = tokio::spawn(run_execution_agent(
-                        self.store.clone(),
-                        self.client.clone(),
-                        ticket.id.clone(),
-                        run_id.clone(),
-                    ));
+                    let store = self.store.clone();
+                    let client = self.client.clone();
+                    let tid = ticket.id.clone();
+                    let rid = run_id.clone();
+                    let wake = self.wake.clone();
+                    let handle = tokio::spawn(async move {
+                        let _guard = WakeOnDrop(wake);
+                        run_execution_agent(store, client, tid, rid).await;
+                    });
                     self.workers.insert(
                         ticket.id.clone(),
                         ActiveWorker {
@@ -390,6 +399,14 @@ impl ScrumMaster {
 
         self.active_workers
             .store(self.workers.len(), Ordering::Release);
+    }
+}
+
+struct WakeOnDrop(Arc<Notify>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
     }
 }
 

@@ -293,7 +293,9 @@ pub fn render_detail_panel(
                                         .when(
                                             matches!(
                                                 ticket.column,
-                                                Column::Blocked | Column::HumanReview | Column::Done
+                                                Column::Blocked
+                                                    | Column::HumanReview
+                                                    | Column::Done
                                             ),
                                             |this| {
                                                 this.child(action_btn(
@@ -474,7 +476,9 @@ pub fn render_detail_panel(
                 )
                 // 3. Active Tab Content
                 .child(match panel.active_tab {
-                    DetailTab::Overview => render_overview_tab(panel, ticket, cx).into_any_element(),
+                    DetailTab::Overview => {
+                        render_overview_tab(panel, ticket, cx).into_any_element()
+                    }
                     DetailTab::Trace => render_trace_tab(panel, ticket, cx).into_any_element(),
                     DetailTab::Memory => render_memory_tab(panel, cx).into_any_element(),
                     DetailTab::Chat => {
@@ -734,10 +738,7 @@ fn render_overview_tab(
         )
 }
 
-fn render_memory_tab(
-    panel: &DetailPanelState,
-    cx: &mut Context<KanbanApp>,
-) -> impl IntoElement {
+fn render_memory_tab(panel: &DetailPanelState, cx: &mut Context<KanbanApp>) -> impl IntoElement {
     let view = panel.memory_view.as_ref();
     let scope = panel.memory_scope;
 
@@ -790,12 +791,11 @@ fn render_memory_tab(
                         .justify_between()
                         .gap_2()
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .children(TicketMemoryScope::ALL.into_iter().enumerate().map(
-                                    |(i, s)| {
+                            div().flex().items_center().gap_1p5().children(
+                                TicketMemoryScope::ALL
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, s)| {
                                         let active = scope == s;
                                         div()
                                             .id(("ticket-mem-scope", i))
@@ -833,18 +833,15 @@ fn render_memory_tab(
                                                     app.set_ticket_memory_scope(s, cx);
                                                 }),
                                             )
-                                    },
-                                )),
+                                    }),
+                            ),
                         )
                         .when_some(view, |this, v| {
                             this.child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0x64748b))
-                                    .child(format!(
-                                        "{} • {}",
-                                        v.ticket_group, v.workspace_group
-                                    )),
+                                    .child(format!("{} • {}", v.ticket_group, v.workspace_group)),
                             )
                         }),
                 ),
@@ -923,33 +920,29 @@ fn render_ticket_memory_section(
         .flex_col()
         .gap_2()
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(accent_hex))
-                                .child(format!("{heading} ({})", items.len())),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .text_xs()
-                                .text_color(rgb(0x64748b))
-                                .child(group_label.to_string()),
-                        ),
-                ),
+            div().flex().items_center().justify_between().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(accent_hex))
+                            .child(format!("{heading} ({})", items.len())),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(0x1e293b))
+                            .text_xs()
+                            .text_color(rgb(0x64748b))
+                            .child(group_label.to_string()),
+                    ),
+            ),
         )
         .when(items.is_empty(), |this| {
             this.child(
@@ -1085,51 +1078,39 @@ fn render_trace_tab(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .children(TraceFilter::ALL.into_iter().enumerate().map(|(i, f)| {
-                            let active = panel.trace_filter == f;
-                            div()
-                                .id(("trace-filter", i))
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .bg(if active {
-                                    rgba(0x38bdf822)
-                                } else {
-                                    rgb(0x1e293b)
-                                })
-                                .border_1()
-                                .border_color(if active {
-                                    rgb(0x38bdf8)
-                                } else {
-                                    rgb(0x334155)
-                                })
-                                .text_xs()
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if active {
-                                    rgb(0x7dd3fc)
-                                } else {
-                                    rgb(0x94a3b8)
-                                })
-                                .cursor_pointer()
-                                .child(f.label())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |app, _, _, cx| {
-                                        cx.stop_propagation();
-                                        app.set_trace_filter(f, cx);
-                                    }),
-                                )
-                        })),
-                )
+                .child(div().flex().items_center().gap_1p5().children(
+                    TraceFilter::ALL.into_iter().enumerate().map(|(i, f)| {
+                        let active = panel.trace_filter == f;
+                        div()
+                            .id(("trace-filter", i))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .bg(if active {
+                                rgba(0x38bdf822)
+                            } else {
+                                rgb(0x1e293b)
+                            })
+                            .border_1()
+                            .border_color(if active { rgb(0x38bdf8) } else { rgb(0x334155) })
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active { rgb(0x7dd3fc) } else { rgb(0x94a3b8) })
+                            .cursor_pointer()
+                            .child(f.label())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |app, _, _, cx| {
+                                    cx.stop_propagation();
+                                    app.set_trace_filter(f, cx);
+                                }),
+                            )
+                    }),
+                ))
                 .child(
                     div()
                         .flex()
@@ -1680,12 +1661,7 @@ fn collapsible_card(
         })
 }
 
-fn kpi_tile(
-    label: &'static str,
-    value: String,
-    sub: &str,
-    accent_hex: u32,
-) -> impl IntoElement {
+fn kpi_tile(label: &'static str, value: String, sub: &str, accent_hex: u32) -> impl IntoElement {
     div()
         .flex_1()
         .min_w_0()
@@ -1737,11 +1713,7 @@ fn tab_btn(
             rgb(0x0f172a)
         })
         .border_1()
-        .border_color(if active {
-            rgb(0x38bdf8)
-        } else {
-            rgb(0x1e293b)
-        })
+        .border_color(if active { rgb(0x38bdf8) } else { rgb(0x1e293b) })
         .hover(|s| s.border_color(rgb(0x38bdf8)))
         .text_xs()
         .font_weight(if active {
@@ -1749,11 +1721,7 @@ fn tab_btn(
         } else {
             FontWeight::MEDIUM
         })
-        .text_color(if active {
-            rgb(0x7dd3fc)
-        } else {
-            rgb(0x94a3b8)
-        })
+        .text_color(if active { rgb(0x7dd3fc) } else { rgb(0x94a3b8) })
         .cursor_pointer()
         .child(label)
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {

@@ -632,8 +632,15 @@ impl BoardStore {
             title: format!("Queue -> {}", target_column.label()),
             detail: system_note.to_string(),
         });
+        let updated_ticket = ticket.clone();
         self.persist_state_locked(&guard)?;
         drop(guard);
+        if expected_column != target_column {
+            let _ = self.inner.memory.record_ticket_status(
+                &updated_ticket,
+                &format!("Queue -> {}", target_column.label()),
+            );
+        }
         self.bump();
         Ok(true)
     }
@@ -653,6 +660,7 @@ impl BoardStore {
         if ticket.active_run_id.as_deref() != Some(run_id) {
             return Ok(false);
         }
+        let summary_title = outcome.summary_title.clone();
         ticket.column = outcome.target_column;
         ticket.active_run_id = None;
         ticket.last_heartbeat_ms = None;
@@ -671,8 +679,13 @@ impl BoardStore {
             title: outcome.summary_title,
             detail: outcome.summary_detail,
         });
+        let updated_ticket = ticket.clone();
         self.persist_state_locked(&guard)?;
         drop(guard);
+        let _ = self
+            .inner
+            .memory
+            .record_ticket_status(&updated_ticket, &summary_title);
         self.bump();
         Ok(true)
     }
@@ -699,6 +712,10 @@ impl BoardStore {
         let stalled_ticket = ticket.clone();
         self.persist_state_locked(&guard)?;
         drop(guard);
+        let _ = self
+            .inner
+            .memory
+            .record_ticket_status(&stalled_ticket, "Moved to Blocked (stalled)");
         let _ = self.inner.memory.record_blocker(&stalled_ticket, &reason);
         self.bump();
         Ok(true)

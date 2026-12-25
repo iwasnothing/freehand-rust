@@ -734,7 +734,9 @@ async fn ticket_chat_preserves_column_and_uses_history_and_workspace() {
     assert_eq!(after_t1.column, Column::HumanReview);
     assert_eq!(after_t1.chat_history[0].role, ChatRole::User);
     assert_eq!(after_t1.chat_history[1].role, ChatRole::Assistant);
-    assert!(after_t1.chat_history[1].content.contains("workspace-secret-42"));
+    assert!(after_t1.chat_history[1]
+        .content
+        .contains("workspace-secret-42"));
     assert_eq!(after_t1.chat_history[1].tool_summary.len(), 1);
     assert!(after_t1.chat_history[1].tool_summary[0].contains("cat notes.txt"));
 
@@ -1000,7 +1002,13 @@ async fn orphan_recovery_recalls_prior_ticket_episodes_across_restart() {
     let (sm, handle) = ScrumMaster::new(reopened.clone(), llm.clone());
     let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
 
-    wait_for_column(&reopened, &ticket_id, Column::HumanReview, Duration::from_secs(5)).await;
+    wait_for_column(
+        &reopened,
+        &ticket_id,
+        Column::HumanReview,
+        Duration::from_secs(5),
+    )
+    .await;
     handle.shutdown();
     let _ = sm_task.await;
 
@@ -1010,5 +1018,76 @@ async fn orphan_recovery_recalls_prior_ticket_episodes_across_restart() {
             .iter()
             .any(|p| p.contains("preserve column_v2 index")),
         "expected recovered execution agent to recall pre-crash episode from grit-core"
+    );
+}
+
+#[tokio::test]
+async fn scrum_master_active_count_clears_and_ticket_memory_node_syncs_on_blocked() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Test immediate active count & memory node sync".into(),
+            description: "Fails during plan".into(),
+            acceptance_criteria: "None".into(),
+            workspace_dir: ws,
+        })
+        .unwrap();
+
+    struct FailingLlm;
+    impl LlmClient for FailingLlm {
+        fn invoke<'a>(
+            &'a self,
+            _cfg: &'a KanbanConfig,
+            _token: &'a str,
+            _instructions: &'a str,
+            _items: &'a [Value],
+            _tools: &'a [Value],
+        ) -> Pin<Box<dyn Future<Output = Result<NormalizedResponse, String>> + Send + 'a>> {
+            Box::pin(async { Err("simulated dead endpoint".to_string()) })
+        }
+    }
+
+    let llm: Arc<dyn LlmClient> = Arc::new(FailingLlm);
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    // Use a huge scan interval (1 hour) to prove WakeOnDrop reconciles active_count immediately.
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_secs(3600)).run_loop());
+
+    wait_for_column(&store, &ticket.id, Column::Blocked, Duration::from_secs(5)).await;
+
+    // active_count() must drop to 0 quickly without waiting 3600s for the next scan tick.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while handle.active_count() != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        handle.active_count(),
+        0,
+        "Scrum Master active_count stayed stale after worker finished"
+    );
+
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    // Verify Ticket node in memory.db reflects "Status: blocked" rather than stale "Status: to-do".
+    use freehand_gui::memory::{ExplorerScopeFilter, ExplorerTypeFilter, MemoryExplorerFilter};
+    let view = store.memory().explore_memory(&MemoryExplorerFilter {
+        scope: ExplorerScopeFilter::All,
+        item_type: ExplorerTypeFilter::All,
+        ..Default::default()
+    });
+    let ticket_prefix = format!("{}:", ticket.id);
+    let ticket_node = view
+        .items
+        .iter()
+        .find(|item| item.title.starts_with(&ticket_prefix))
+        .expect("Ticket node present in memory explorer");
+    assert!(
+        ticket_node.content.contains("Status: blocked"),
+        "expected Ticket node summary to contain 'Status: blocked', got: {}",
+        ticket_node.content
     );
 }

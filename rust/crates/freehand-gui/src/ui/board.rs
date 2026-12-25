@@ -7,13 +7,13 @@ use crate::ui::detail_panel::{
 };
 use crate::ui::memory_explorer::{render_memory_explorer, MemoryExplorerState};
 use crate::ui::ticket_modal::{render_create_ticket_modal, CreateTicketModalState};
-use uuid::Uuid;
 use gpui::{
     actions, div, prelude::*, px, rgb, rgba, size, App, AsyncApp, Context, FocusHandle, Focusable,
     Half, KeyBinding, MouseButton, Pixels, Point, Render, WeakEntity, Window,
 };
 use std::path::PathBuf;
 use std::time::Duration;
+use uuid::Uuid;
 
 actions!(kanban_board, [CloseOverlay]);
 
@@ -102,19 +102,22 @@ impl KanbanApp {
         let sync_store = store.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut last_rev = sync_store.revision();
+            let mut last_active = 0usize;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
                 let cur_rev = sync_store.revision();
                 let updated = this.update(cx, |app, cx| {
-                    let has_active = app.scrum.active_count() > 0;
+                    let cur_active = app.scrum.active_count();
+                    let active_changed = cur_active != last_active;
+                    last_active = cur_active;
                     if cur_rev != last_rev {
                         last_rev = cur_rev;
                         app.snapshot = app.store.snapshot();
                         cx.notify();
-                    } else if has_active {
-                        // Refresh elapsed timers on active cards.
+                    } else if active_changed || cur_active > 0 {
+                        // Refresh active badge when workers finish and elapsed timers while active.
                         cx.notify();
                     }
                 });
@@ -436,11 +439,7 @@ impl KanbanApp {
         self.refresh_memory_explorer(cx);
     }
 
-    pub fn set_memory_explorer_type(
-        &mut self,
-        ty: ExplorerTypeFilter,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_memory_explorer_type(&mut self, ty: ExplorerTypeFilter, cx: &mut Context<Self>) {
         if let Some(exp) = self.memory_explorer.as_mut() {
             exp.filter.item_type = ty;
         }
@@ -740,13 +739,22 @@ impl KanbanApp {
             // Footer metadata
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .text_xs()
                     .text_color(rgb(0x94a3b8))
-                    .child(format!("📁 {ws_name}"))
-                    .child(format!(
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(format!("📁 {}", truncate_label(&ws_name, 18))),
+                    )
+                    .child(div().flex_shrink_0().child(format!(
                         "i{} • {}t{}{}",
                         ticket.current_iteration,
                         ticket.trace.len(),
@@ -760,7 +768,7 @@ impl KanbanApp {
                         } else {
                             format!(" • 💬{}", ticket.chat_history.len())
                         }
-                    )),
+                    ))),
             )
     }
 }
@@ -905,6 +913,8 @@ impl Render for KanbanApp {
                 let warnings = self.snapshot.load_warnings.clone();
                 this.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .px_5()
                         .py_2()
                         .bg(rgba(0xf59e0b22))
@@ -914,17 +924,27 @@ impl Render for KanbanApp {
                         .items_center()
                         .justify_between()
                         .gap_3()
-                        .child(div().flex_1().flex().flex_col().gap_1().children(
-                            warnings.into_iter().map(|msg| {
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xfef3c7))
-                                    .child(format!("⚠ {msg}"))
-                            }),
-                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(warnings.into_iter().map(|msg| {
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(0xfef3c7))
+                                        .child(format!("⚠ {msg}"))
+                                })),
+                        )
                         .child(
                             div()
                                 .id("dismiss-load-warnings-btn")
+                                .flex_shrink_0()
                                 .px_2()
                                 .py_1()
                                 .rounded_md()

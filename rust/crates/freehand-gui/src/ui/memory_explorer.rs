@@ -448,7 +448,11 @@ fn render_memory_list_card(
         .id(("mem-item-card", ix))
         .p_3()
         .rounded_lg()
-        .bg(if selected { rgb(0x172554) } else { rgb(0x1e293b) })
+        .bg(if selected {
+            rgb(0x172554)
+        } else {
+            rgb(0x1e293b)
+        })
         .border_1()
         .border_color(if selected {
             rgb(0x22d3ee)
