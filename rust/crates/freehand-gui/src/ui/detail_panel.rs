@@ -95,6 +95,8 @@ pub struct DetailPanelState {
     pub ticket_id: String,
     pub active_tab: DetailTab,
     pub brief_expanded: bool,
+    pub completion_expanded: bool,
+    pub review_expanded: bool,
     pub plan_expanded: bool,
     pub gap_expanded: bool,
     pub expanded_traces: HashSet<usize>,
@@ -140,6 +142,14 @@ impl DetailPanelState {
             ticket_id,
             active_tab: DetailTab::Overview,
             brief_expanded: initial_column == Column::ToDo,
+            completion_expanded: matches!(
+                initial_column,
+                Column::AgentReview | Column::HumanReview | Column::Done
+            ),
+            review_expanded: matches!(
+                initial_column,
+                Column::HumanReview | Column::Done | Column::Blocked
+            ),
             plan_expanded: false,
             gap_expanded: false,
             expanded_traces: HashSet::new(),
@@ -368,22 +378,40 @@ pub fn render_detail_panel(
                                     ticket.column.accent_hex(),
                                 ))
                                 .child(kpi_tile(
-                                    "EXECUTION PLAN",
-                                    if ticket.latest_plan.is_some() {
-                                        if plan_steps > 0 {
-                                            format!("{plan_steps} steps")
-                                        } else {
-                                            "Ready".to_string()
+                                    "REVIEW RESULT",
+                                    match &ticket.latest_review_result {
+                                        Some(r) if r.passed => "PASS".to_string(),
+                                        Some(_) => "FAIL".to_string(),
+                                        None if ticket.latest_plan.is_some() => {
+                                            if plan_steps > 0 {
+                                                format!("{plan_steps} steps")
+                                            } else {
+                                                "Pending".to_string()
+                                            }
                                         }
-                                    } else {
-                                        "Pending".to_string()
+                                        None => "Pending".to_string(),
                                     },
-                                    if ticket.latest_gap_analysis.is_some() {
-                                        "Has gap notes"
-                                    } else {
-                                        "Latest plan"
+                                    match &ticket.latest_review_result {
+                                        Some(r) => {
+                                            if r.passed {
+                                                "Independent review passed"
+                                            } else {
+                                                "Needs rework"
+                                            }
+                                        }
+                                        None if ticket.completion_summary.is_some() => {
+                                            "Summary ready"
+                                        }
+                                        None if ticket.latest_gap_analysis.is_some() => {
+                                            "Has gap notes"
+                                        }
+                                        None => "Awaiting review",
                                     },
-                                    0x38bdf8,
+                                    match &ticket.latest_review_result {
+                                        Some(r) if r.passed => 0x34d399,
+                                        Some(_) => 0xf87171,
+                                        None => 0x38bdf8,
+                                    },
                                 ))
                                 .child(kpi_tile(
                                     "TRACE",
@@ -577,6 +605,98 @@ fn render_overview_tab(
                     .into_any_element()
             },
         ))
+        // Collapsible Task Completion Summary
+        .when_some(ticket.completion_summary.as_ref(), |this, summary_text| {
+            let badge = if ticket.current_iteration > 0 {
+                Some(format!("Iter {}", ticket.current_iteration))
+            } else {
+                None
+            };
+            let one_line = summarize_one_line(summary_text, 96);
+            this.child(collapsible_card(
+                "completion-summary-card",
+                "Task Completion Summary",
+                badge,
+                &one_line,
+                0x34d399,
+                panel.completion_expanded,
+                cx.listener(|app, _, _, cx| app.toggle_completion_expanded(cx)),
+                || render_markdown(summary_text).into_any_element(),
+            ))
+        })
+        // Collapsible Independent Review Result
+        .when_some(ticket.latest_review_result.as_ref(), |this, review| {
+            let accent_hex = if review.passed { 0x34d399 } else { 0xf87171 };
+            let badge = Some(if review.passed {
+                format!("PASS • Iter {}", review.iteration)
+            } else {
+                format!("FAIL • Iter {}", review.iteration)
+            });
+            let preview_src = if !review.summary.trim().is_empty() {
+                review.summary.as_str()
+            } else {
+                review.gap_analysis.as_str()
+            };
+            let one_line = summarize_one_line(preview_src, 96);
+            this.child(collapsible_card(
+                "review-result-card",
+                "Review Result",
+                badge,
+                &one_line,
+                accent_hex,
+                panel.review_expanded,
+                cx.listener(|app, _, _, cx| app.toggle_review_expanded(cx)),
+                || {
+                    let has_gap = !review.gap_analysis.trim().is_empty();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(accent_hex))
+                                        .child(if review.passed {
+                                            "Verification Summary"
+                                        } else {
+                                            "Review Summary"
+                                        }),
+                                )
+                                .child(render_markdown(if review.summary.trim().is_empty() {
+                                    "_(No review summary provided)_"
+                                } else {
+                                    &review.summary
+                                })),
+                        )
+                        .when(has_gap, |body| {
+                            body.child(
+                                div()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(rgb(0x334155))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf59e0b))
+                                            .child("Gap Analysis"),
+                                    )
+                                    .child(render_markdown(&review.gap_analysis)),
+                            )
+                        })
+                        .into_any_element()
+                },
+            ))
+        })
         // Collapsible Latest Execution Plan
         .when_some(ticket.latest_plan.as_ref(), |this, plan| {
             let steps = count_plan_steps(plan);

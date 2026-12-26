@@ -174,6 +174,15 @@ pub struct ChatMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewResult {
+    pub passed: bool,
+    pub summary: String,
+    pub gap_analysis: String,
+    pub iteration: u32,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
     pub objective: String,
@@ -190,6 +199,10 @@ pub struct Ticket {
     pub blocked_reason: Option<String>,
     pub latest_plan: Option<String>,
     pub latest_gap_analysis: Option<String>,
+    #[serde(default)]
+    pub completion_summary: Option<String>,
+    #[serde(default)]
+    pub latest_review_result: Option<ReviewResult>,
     #[serde(default)]
     pub trace: Vec<TraceEntry>,
     #[serde(default)]
@@ -521,6 +534,8 @@ impl BoardStore {
             blocked_reason: None,
             latest_plan: None,
             latest_gap_analysis: None,
+            completion_summary: None,
+            latest_review_result: None,
             trace: vec![TraceEntry {
                 timestamp_ms: ts,
                 iteration: 0,
@@ -784,6 +799,52 @@ impl BoardStore {
         if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
             if ticket.active_run_id.as_deref() == Some(run_id) {
                 ticket.latest_gap_analysis = Some(gap);
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+                self.persist_state_locked(&guard)?;
+            }
+        }
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn set_completion_summary(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        summary: String,
+    ) -> Result<()> {
+        let trimmed = summary.trim().to_string();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.completion_summary = Some(trimmed);
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+                self.persist_state_locked(&guard)?;
+            }
+        }
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn set_latest_review_result(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        result: ReviewResult,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.latest_review_result = Some(result);
                 ticket.last_heartbeat_ms = Some(ts);
                 ticket.updated_at_ms = ts;
                 self.persist_state_locked(&guard)?;

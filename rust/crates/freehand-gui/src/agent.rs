@@ -1,5 +1,7 @@
 use crate::memory::{workspace_group, GLOBAL_GROUP};
-use crate::model::{BoardStore, ChatRole, Column, KanbanConfig, RunOutcome, Ticket, TraceKind};
+use crate::model::{
+    now_ms, BoardStore, ChatRole, Column, KanbanConfig, ReviewResult, RunOutcome, Ticket, TraceKind,
+};
 use freehand_adapters::NormalizedResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -443,7 +445,7 @@ pub async fn run_execution_agent(
              Human / Review Comments:\n{comments}\n\n\
              Recent Ticket Chat:\n{chat}\n\n\
              Execution Plan:\n{plan}\n\n\
-             Execute all steps completely, verify your work in the workspace, and summarize what was done.",
+             Execute all steps completely, verify your work in the workspace, and end with a concise Markdown completion summary covering what was changed, files modified/created, and verification performed.",
             ws = initial_ticket.workspace_dir.display(),
             obj = initial_ticket.objective,
             desc = initial_ticket.description,
@@ -569,6 +571,10 @@ pub async fn run_execution_agent(
             );
         }
 
+        if !exec_summary.trim().is_empty() {
+            let _ = store.set_completion_summary(&ticket_id, &run_id, exec_summary.clone());
+        }
+
         // --- PHASE 3: SELF-REVIEW & GAP ANALYSIS ---
         if !store.is_run_active(&ticket_id, &run_id) {
             return;
@@ -631,6 +637,9 @@ pub async fn run_execution_agent(
         let verdict = parse_review_verdict(&review_raw);
 
         if verdict.passed {
+            if exec_summary.trim().is_empty() && !verdict.summary.trim().is_empty() {
+                let _ = store.set_completion_summary(&ticket_id, &run_id, verdict.summary.clone());
+            }
             let _ = store.append_trace(
                 &ticket_id,
                 Some(&run_id),
@@ -786,6 +795,7 @@ pub async fn run_review_agent(
          Long-Term Memory Recall (Global Standards & Ticket History):\n{mem}\n\n\
          Human / Prior Comments:\n{comments}\n\n\
          Latest Execution Plan:\n{plan}\n\n\
+         Task Completion Summary:\n{completion}\n\n\
          Verify the workspace output and return the JSON review verdict.",
         id = ticket.id,
         ws = ticket.workspace_dir.display(),
@@ -795,6 +805,7 @@ pub async fn run_review_agent(
         mem = memory_block,
         comments = format_comments_block(&ticket),
         plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
+        completion = ticket.completion_summary.as_deref().unwrap_or("(none)"),
     );
 
     let mut items = vec![serde_json::json!({"role": "user", "content": prompt})];
@@ -888,6 +899,15 @@ pub async fn run_review_agent(
         return;
     }
     let verdict = parse_review_verdict(&final_reply);
+    let review_result = ReviewResult {
+        passed: verdict.passed,
+        summary: verdict.summary.clone(),
+        gap_analysis: verdict.gap_analysis.clone(),
+        iteration: ticket.current_iteration,
+        timestamp_ms: now_ms(),
+    };
+    let _ = store.set_latest_review_result(&ticket_id, &run_id, review_result);
+
     if verdict.passed {
         let _ = store.append_trace(
             &ticket_id,
@@ -1031,6 +1051,8 @@ pub async fn run_chat_turn(store: BoardStore, client: Arc<dyn LlmClient>, ticket
          Acceptance Criteria:\n{ac}\n\
          Blocked Reason: {blocked}\n\
          Latest Plan:\n{plan}\n\
+         Task Completion Summary:\n{completion}\n\
+         Latest Review Result:\n{review}\n\
          Latest Gap Analysis:\n{gap}\n\
          Review Comments:\n{comments}\n\
          Recent Execution Trace:\n{trace}\n\n\
@@ -1049,6 +1071,8 @@ pub async fn run_chat_turn(store: BoardStore, client: Arc<dyn LlmClient>, ticket
         ac = ticket.acceptance_criteria,
         blocked = ticket.blocked_reason.as_deref().unwrap_or("None"),
         plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
+        completion = ticket.completion_summary.as_deref().unwrap_or("(none)"),
+        review = format_review_result_block(&ticket),
         gap = ticket.latest_gap_analysis.as_deref().unwrap_or("(none)"),
         comments = format_comments_block(&ticket),
         trace = format_recent_trace_block(&ticket),
@@ -1214,6 +1238,8 @@ pub async fn run_done_consolidation(
          Description: {desc}\n\
          Acceptance Criteria: {ac}\n\
          Latest Plan:\n{plan}\n\
+         Task Completion Summary:\n{completion}\n\
+         Latest Review Result:\n{review}\n\
          Latest Gap Analysis:\n{gap}\n\
          Review Comments:\n{comments}\n\
          Recent Trace:\n{trace}",
@@ -1223,6 +1249,8 @@ pub async fn run_done_consolidation(
         desc = ticket.description,
         ac = ticket.acceptance_criteria,
         plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
+        completion = ticket.completion_summary.as_deref().unwrap_or("(none)"),
+        review = format_review_result_block(&ticket),
         gap = ticket.latest_gap_analysis.as_deref().unwrap_or("(none)"),
         comments = format_comments_block(&ticket),
         trace = format_recent_trace_block(&ticket),
@@ -1458,3 +1486,187 @@ pub async fn run_human_comment_distillation(
         );
     }
 }
+
+fn format_review_result_block(ticket: &Ticket) -> String {
+    let Some(res) = &ticket.latest_review_result else {
+        return "(none)".to_string();
+    };
+    let status = if res.passed { "PASS" } else { "FAIL" };
+    if res.gap_analysis.trim().is_empty() {
+        format!("[{status} | iter {}]\n{}", res.iteration, res.summary)
+    } else {
+        format!(
+            "[{status} | iter {}]\nSummary: {}\nGap Analysis: {}",
+            res.iteration, res.summary, res.gap_analysis
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TicketDraftRequest {
+    pub objective: String,
+    pub workspace_dir: PathBuf,
+    pub existing_description: String,
+    pub existing_acceptance_criteria: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketDraft {
+    pub description: String,
+    pub acceptance_criteria: String,
+}
+
+/// Parses a structured `TicketDraft` from raw LLM output.
+/// Prefers JSON (`{"description": "...", "acceptance_criteria": "..."}`), with a Markdown fallback.
+pub fn parse_ticket_draft(raw: &str) -> std::result::Result<TicketDraft, String> {
+    if let Some(mut parsed) = parse_json_payload::<TicketDraft>(raw) {
+        parsed.description = parsed.description.trim().to_string();
+        parsed.acceptance_criteria = parsed.acceptance_criteria.trim().to_string();
+        if !parsed.description.is_empty() || !parsed.acceptance_criteria.is_empty() {
+            return Ok(parsed);
+        }
+    }
+
+    // Fallback: attempt to split Markdown output containing an Acceptance Criteria heading/section.
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("LLM returned an empty response.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find("acceptance criteria") {
+        let before = trimmed[..pos]
+            .trim()
+            .trim_end_matches('#')
+            .trim()
+            .trim_start_matches('#')
+            .trim();
+        let desc = before
+            .strip_prefix("Task Description")
+            .or_else(|| before.strip_prefix("Description"))
+            .unwrap_or(before)
+            .trim_start_matches(':')
+            .trim()
+            .to_string();
+        let after_heading = &trimmed[pos + "acceptance criteria".len()..];
+        let ac = after_heading
+            .trim_start_matches(':')
+            .trim_start_matches('*')
+            .trim()
+            .to_string();
+        if !desc.is_empty() || !ac.is_empty() {
+            return Ok(TicketDraft {
+                description: desc,
+                acceptance_criteria: ac,
+            });
+        }
+    }
+
+    Err("Could not parse Description and Acceptance Criteria from LLM response.".to_string())
+}
+
+fn collect_workspace_listing(workspace_dir: &std::path::Path) -> String {
+    if !workspace_dir.is_dir() {
+        return "(workspace directory not yet available)".to_string();
+    }
+    let Ok(entries) = std::fs::read_dir(workspace_dir) else {
+        return "(unable to list workspace directory)".to_string();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') && name != ".github" {
+                return None;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            Some(if is_dir { format!("{name}/") } else { name })
+        })
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        return "(empty directory)".to_string();
+    }
+    let total = names.len();
+    let shown: Vec<String> = names.into_iter().take(30).collect();
+    if total > shown.len() {
+        format!("{}\n... ({} total entries)", shown.join(", "), total)
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// Generates a structured Task Description and verifiable Acceptance Criteria from an Objective
+/// using the configured LLM provider, grounded in workspace structure and long-term memory.
+pub async fn generate_ticket_draft(
+    store: BoardStore,
+    client: Arc<dyn LlmClient>,
+    req: TicketDraftRequest,
+) -> std::result::Result<TicketDraft, String> {
+    let objective = req.objective.trim().to_string();
+    if objective.is_empty() {
+        return Err("Objective is required to generate a ticket draft.".to_string());
+    }
+
+    let ws_dir = req.workspace_dir.clone();
+    let mem = store.memory();
+    let (workspace_listing, memory_lessons) = tokio::task::spawn_blocking(move || {
+        let listing = collect_workspace_listing(&ws_dir);
+        let wg = workspace_group(&ws_dir);
+        let mut lessons = mem.list_active_lessons(&wg);
+        lessons.extend(mem.list_active_lessons(GLOBAL_GROUP));
+        let lesson_block = if lessons.is_empty() {
+            "None".to_string()
+        } else {
+            lessons
+                .into_iter()
+                .take(8)
+                .map(|l| format!("- [{}] {}", l.group_id, l.text))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        (listing, lesson_block)
+    })
+    .await
+    .unwrap_or_else(|_| ("(unavailable)".to_string(), "None".to_string()));
+
+    let cfg = store.config();
+    let token = resolve_token(&store, &cfg);
+
+    let instructions = "You are a senior software engineer and product owner writing a Kanban task ticket for an autonomous coding agent. \
+        Given the ticket Objective (plus optional workspace context, conventions, and rough notes), write:\n\
+        1. `description`: a concise, actionable task description explaining scope, implementation approach, and edge cases.\n\
+        2. `acceptance_criteria`: a concrete, verifiable Markdown bullet checklist (`- ...`) that an independent reviewer can check objectively (files, behavior, tests/commands).\n\
+        Respond with ONLY a valid JSON object: {\"description\": \"...\", \"acceptance_criteria\": \"...\"}. \
+        Do not wrap the response in extra prose outside the JSON object.";
+
+    let prompt = format!(
+        "Objective:\n{obj}\n\n\
+         Workspace Path: {ws}\n\
+         Workspace Top-Level Entries:\n{listing}\n\n\
+         Known Workspace / Global Conventions:\n{lessons}\n\n\
+         Existing Draft Description (refine if provided):\n{desc}\n\n\
+         Existing Draft Acceptance Criteria (refine if provided):\n{ac}\n\n\
+         Return ONLY JSON: {{\"description\": string, \"acceptance_criteria\": string}}",
+        obj = objective,
+        ws = req.workspace_dir.display(),
+        listing = workspace_listing,
+        lessons = memory_lessons,
+        desc = if req.existing_description.trim().is_empty() {
+            "(none)"
+        } else {
+            req.existing_description.trim()
+        },
+        ac = if req.existing_acceptance_criteria.trim().is_empty() {
+            "(none)"
+        } else {
+            req.existing_acceptance_criteria.trim()
+        },
+    );
+    let items = vec![serde_json::json!({"role": "user", "content": prompt})];
+    let resp = client
+        .invoke(&cfg, &token, instructions, &items, &[])
+        .await?;
+    let (raw, _) = extract_reply_and_tool_calls(&resp);
+    parse_ticket_draft(&raw)
+}
+

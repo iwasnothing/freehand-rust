@@ -1,3 +1,4 @@
+use crate::agent::TicketDraftRequest;
 use crate::memory::{ExplorerScopeFilter, ExplorerTypeFilter};
 use crate::model::{now_ms, BoardSnapshot, BoardStore, Column, NewTicketInput, Ticket};
 use crate::scrum_master::ScrumMasterHandle;
@@ -232,6 +233,76 @@ impl KanbanApp {
                 cx.notify();
             }
         }
+    }
+
+    pub fn generate_ticket_fields_with_ai(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        if modal.generating {
+            return;
+        }
+        let objective = modal.objective.read(cx).text();
+        if objective.trim().is_empty() {
+            modal.error = Some("Enter an Objective first to generate with AI.".into());
+            cx.notify();
+            return;
+        }
+        let existing_description = modal.description.read(cx).text();
+        let existing_acceptance_criteria = modal.acceptance_criteria.read(cx).text();
+        let ws_raw = modal.workspace.read(cx).text();
+        let workspace_dir = PathBuf::from(ws_raw.trim());
+
+        modal.generating = true;
+        modal.error = None;
+        modal.generation_seq = modal.generation_seq.wrapping_add(1);
+        let seq = modal.generation_seq;
+        cx.notify();
+
+        let rx = self.scrum.generate_ticket_draft(TicketDraftRequest {
+            objective,
+            workspace_dir,
+            existing_description,
+            existing_acceptance_criteria,
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome = match rx.await {
+                Ok(res) => res,
+                Err(_) => Err("AI draft request was cancelled.".to_string()),
+            };
+            let _ = this.update(cx, |app, cx| {
+                let Some(modal) = app.create_modal.as_mut() else {
+                    return;
+                };
+                if modal.generation_seq != seq {
+                    return;
+                }
+                modal.generating = false;
+                match outcome {
+                    Ok(draft) => {
+                        modal.error = None;
+                        if !draft.description.is_empty() {
+                            let desc = draft.description;
+                            modal
+                                .description
+                                .update(cx, |input, cx| input.set_text(desc, cx));
+                        }
+                        if !draft.acceptance_criteria.is_empty() {
+                            let ac = draft.acceptance_criteria;
+                            modal
+                                .acceptance_criteria
+                                .update(cx, |input, cx| input.set_text(ac, cx));
+                        }
+                    }
+                    Err(err) => {
+                        modal.error = Some(format!("AI generation failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn open_config_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -511,6 +582,20 @@ impl KanbanApp {
         }
     }
 
+    pub fn toggle_completion_expanded(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.completion_expanded = !panel.completion_expanded;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_review_expanded(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.review_expanded = !panel.review_expanded;
+            cx.notify();
+        }
+    }
+
     pub fn toggle_plan_expanded(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = self.detail_panel.as_mut() {
             panel.plan_expanded = !panel.plan_expanded;
@@ -723,6 +808,38 @@ impl KanbanApp {
                     .text_color(rgb(0xf8fafc))
                     .child(truncate_label(&ticket.objective, 96)),
             )
+            // Latest Review Result pill if present
+            .when_some(ticket.latest_review_result.as_ref(), |this, review| {
+                let (bg, fg, label) = if review.passed {
+                    (
+                        rgba(0x10b98122),
+                        rgb(0x6ee7b7),
+                        format!("✓ Review Pass • i{}", review.iteration),
+                    )
+                } else {
+                    (
+                        rgba(0xef444422),
+                        rgb(0xfca5a5),
+                        format!("✗ Review Fail • i{}", review.iteration),
+                    )
+                };
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(bg)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(label),
+                        ),
+                )
+            })
             // Blocked reason if present
             .when_some(ticket.blocked_reason.clone(), |this, reason| {
                 this.child(

@@ -1091,3 +1091,186 @@ async fn scrum_master_active_count_clears_and_ticket_memory_node_syncs_on_blocke
         ticket_node.content
     );
 }
+
+#[tokio::test]
+async fn completion_summary_and_review_result_persist_on_pass_and_fail() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Create greeting file".into(),
+            description: "Write hello.txt".into(),
+            acceptance_criteria: "- hello.txt exists and contains hi".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+
+    // Scripted sequence:
+    // 1. Plan
+    // 2. Execute (returns completion summary directly)
+    // 3. Self-review PASS
+    // 4. Independent Review FAIL (returns to ToDo)
+    // 5. Re-plan
+    // 6. Re-execute (updated completion summary)
+    // 7. Re-self-review PASS
+    // 8. Independent Review PASS (-> HumanReview)
+    let llm = ScriptedLlm::new(vec![
+        text_response("1. Write hello.txt"),
+        text_response("## Completed\n- Created `hello.txt` (draft v1)"),
+        text_response(r#"{"passed": true, "summary": "Self-review ok v1", "gap_analysis": ""}"#),
+        text_response(
+            r#"{"passed": false, "summary": "Draft v1 missing newline", "gap_analysis": "Ensure hello.txt contains hi"}"#,
+        ),
+        text_response("1. Fix hello.txt content"),
+        text_response("## Completed\n- Updated `hello.txt` with `hi`\n- Verified output"),
+        text_response(r#"{"passed": true, "summary": "Self-review ok v2", "gap_analysis": ""}"#),
+        text_response(
+            r#"{"passed": true, "summary": "Verified hello.txt contains hi and passes all criteria.", "gap_analysis": ""}"#,
+        ),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm.clone());
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+
+    wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(5)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let loaded = store.get_ticket(&ticket.id).unwrap();
+    assert_eq!(
+        loaded.completion_summary.as_deref(),
+        Some("## Completed\n- Updated `hello.txt` with `hi`\n- Verified output")
+    );
+    let rev = loaded
+        .latest_review_result
+        .as_ref()
+        .expect("latest_review_result populated");
+    assert!(rev.passed);
+    assert_eq!(
+        rev.summary,
+        "Verified hello.txt contains hi and passes all criteria."
+    );
+    assert!(rev.gap_analysis.is_empty());
+
+    // Confirm the review agent prompt received the Task Completion Summary
+    let prompts = llm.recorded_prompts();
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("Task Completion Summary:") && p.contains("Updated `hello.txt`")),
+        "expected independent review prompt to include Task Completion Summary"
+    );
+
+    // Reload from disk and verify persistence
+    let reopened = BoardStore::open(tmp.path()).unwrap();
+    let reloaded = reopened.get_ticket(&ticket.id).unwrap();
+    assert_eq!(reloaded.completion_summary, loaded.completion_summary);
+    assert_eq!(reloaded.latest_review_result, loaded.latest_review_result);
+}
+
+#[test]
+fn legacy_board_json_without_summary_or_review_result_deserializes() {
+    let tmp = tempdir().unwrap();
+    let kanban_dir = tmp.path().join("kanban");
+    std::fs::create_dir_all(&kanban_dir).unwrap();
+    let legacy = serde_json::json!({
+        "next_seq": 1,
+        "tickets": [{
+            "id": "FH-001",
+            "objective": "Legacy ticket",
+            "description": "Old format",
+            "acceptance_criteria": "- Works",
+            "workspace_dir": tmp.path(),
+            "column": "human-review",
+            "created_at_ms": 1000,
+            "updated_at_ms": 2000,
+            "last_heartbeat_ms": null,
+            "current_iteration": 1,
+            "review_rejections": 0,
+            "active_run_id": null,
+            "blocked_reason": null,
+            "latest_plan": "1. Do thing",
+            "latest_gap_analysis": null,
+            "trace": [],
+            "comments": [],
+            "chat_history": []
+        }]
+    });
+    std::fs::write(
+        kanban_dir.join("board.json"),
+        serde_json::to_string_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    assert!(store.load_warnings().is_empty());
+    let t = store.get_ticket("FH-001").unwrap();
+    assert!(t.completion_summary.is_none());
+    assert!(t.latest_review_result.is_none());
+}
+
+#[test]
+fn ticket_draft_parser_handles_json_fenced_and_markdown_fallback() {
+    use freehand_gui::agent::parse_ticket_draft;
+
+    let raw_json = r#"{"description": "Build CLI parser", "acceptance_criteria": "- Parses flags\n- Exits 0"}"#;
+    let d1 = parse_ticket_draft(raw_json).unwrap();
+    assert_eq!(d1.description, "Build CLI parser");
+    assert_eq!(d1.acceptance_criteria, "- Parses flags\n- Exits 0");
+
+    let fenced = "Here is the draft:\n```json\n{\"description\": \"Add cache\", \"acceptance_criteria\": \"- Cache hit verified\"}\n```";
+    let d2 = parse_ticket_draft(fenced).unwrap();
+    assert_eq!(d2.description, "Add cache");
+    assert_eq!(d2.acceptance_criteria, "- Cache hit verified");
+
+    let md_fallback = "## Task Description\nImplement rate limiter middleware.\n\n## Acceptance Criteria\n- Returns 429 when limit exceeded\n- Unit tests pass";
+    let d3 = parse_ticket_draft(md_fallback).unwrap();
+    assert_eq!(d3.description, "Implement rate limiter middleware.");
+    assert!(d3.acceptance_criteria.contains("Returns 429"));
+}
+
+#[tokio::test]
+async fn scrum_master_generates_ticket_draft_with_workspace_context() {
+    use freehand_gui::agent::TicketDraftRequest;
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("sample-repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let llm = ScriptedLlm::new(vec![text_response(
+        r#"{"description": "Add a `--json` flag to the CLI in `src/` to output structured results.", "acceptance_criteria": "- `cargo test` passes\n- CLI outputs valid JSON when `--json` is passed"}"#,
+    )]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm.clone());
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_secs(60)).run_loop());
+
+    let rx = handle.generate_ticket_draft(TicketDraftRequest {
+        objective: "Add JSON output mode to CLI".into(),
+        workspace_dir: ws.clone(),
+        existing_description: String::new(),
+        existing_acceptance_criteria: String::new(),
+    });
+    let draft = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("timed out waiting for AI draft")
+        .expect("oneshot channel closed")
+        .expect("draft generation succeeded");
+
+    assert!(draft.description.contains("--json"));
+    assert!(draft.acceptance_criteria.contains("cargo test"));
+
+    let prompts = llm.recorded_prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Add JSON output mode to CLI"));
+    assert!(prompts[0].contains("Cargo.toml"));
+    assert!(prompts[0].contains("src/"));
+
+    handle.shutdown();
+    let _ = sm_task.await;
+}
+

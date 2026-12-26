@@ -1755,6 +1755,8 @@ mod tests {
             blocked_reason: None,
             latest_plan: None,
             latest_gap_analysis: None,
+            completion_summary: None,
+            latest_review_result: None,
             trace: Vec::new(),
             comments: Vec::new(),
             chat_history: Vec::new(),

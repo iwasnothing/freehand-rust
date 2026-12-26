@@ -8,6 +8,8 @@ pub struct CreateTicketModalState {
     pub description: Entity<TextInput>,
     pub acceptance_criteria: Entity<TextInput>,
     pub workspace: Entity<TextInput>,
+    pub generating: bool,
+    pub generation_seq: u64,
     pub error: Option<String>,
 }
 
@@ -41,6 +43,8 @@ impl CreateTicketModalState {
             description,
             acceptance_criteria,
             workspace,
+            generating: false,
+            generation_seq: 0,
             error: None,
         }
     }
@@ -51,6 +55,7 @@ pub fn render_create_ticket_modal(
     cx: &mut Context<KanbanApp>,
 ) -> impl IntoElement {
     let error = modal.error.clone();
+    let generating = modal.generating;
     let objective = modal.objective.clone();
     let description = modal.description.clone();
     let acceptance_criteria = modal.acceptance_criteria.clone();
@@ -122,6 +127,54 @@ pub fn render_create_ticket_modal(
                         ),
                 )
                 .child(field_block("Objective *", objective))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x94a3b8))
+                                .child("Use AI to draft Task Description & Acceptance Criteria from the Objective"),
+                        )
+                        .child(
+                            div()
+                                .id("generate-ticket-ai-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(if generating {
+                                    rgb(0x475569)
+                                } else {
+                                    rgb(0x6d28d9)
+                                })
+                                .hover(|s| {
+                                    if generating {
+                                        s
+                                    } else {
+                                        s.bg(rgb(0x7c3aed))
+                                    }
+                                })
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .child(if generating {
+                                    "Generating…"
+                                } else {
+                                    "✨ Generate with AI"
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.generate_ticket_fields_with_ai(cx);
+                                    }),
+                                ),
+                        ),
+                )
                 .child(field_block("Task Description", description))
                 .child(field_block("Acceptance Criteria *", acceptance_criteria))
                 .child(
