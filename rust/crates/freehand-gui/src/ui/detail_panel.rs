@@ -1,7 +1,9 @@
 use crate::memory::{MemoryEdgeView, MemoryItemView, TicketMemoryView};
-use crate::model::{ChatRole, Column, Ticket, TraceEntry, TraceKind};
+use crate::model::{now_ms, ArtifactKind, ChatRole, Column, Ticket, TraceEntry, TraceKind};
 use crate::ui::board::KanbanApp;
-use crate::ui::markdown::{count_plan_steps, render_code_box, render_markdown, summarize_one_line};
+use crate::ui::markdown::{
+    count_plan_steps, render_code_box, render_inline_markdown, render_markdown, summarize_one_line,
+};
 use crate::ui::memory_explorer::{edge_rel_hex, item_kind_hex};
 use crate::ui::text_input::TextInput;
 use gpui::{div, prelude::*, px, rgb, rgba, AnyElement, Context, Entity, FontWeight, MouseButton};
@@ -94,9 +96,8 @@ impl TraceFilter {
 pub struct DetailPanelState {
     pub ticket_id: String,
     pub active_tab: DetailTab,
+    pub outcome_expanded: bool,
     pub brief_expanded: bool,
-    pub completion_expanded: bool,
-    pub review_expanded: bool,
     pub plan_expanded: bool,
     pub gap_expanded: bool,
     pub expanded_traces: HashSet<usize>,
@@ -141,15 +142,8 @@ impl DetailPanelState {
         Self {
             ticket_id,
             active_tab: DetailTab::Overview,
-            brief_expanded: initial_column == Column::ToDo,
-            completion_expanded: matches!(
-                initial_column,
-                Column::AgentReview | Column::HumanReview | Column::Done
-            ),
-            review_expanded: matches!(
-                initial_column,
-                Column::HumanReview | Column::Done | Column::Blocked
-            ),
+            outcome_expanded: true,
+            brief_expanded: matches!(initial_column, Column::ToDo | Column::HumanReview),
             plan_expanded: false,
             gap_expanded: false,
             expanded_traces: HashSet::new(),
@@ -353,23 +347,102 @@ pub fn render_detail_panel(
                                         ),
                                 ),
                         )
-                        // Row 2: Objective title
+                        // Row 2: Objective title + Run Telemetry Metadata strip
                         .child(
                             div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xf8fafc))
-                                .child(ticket.objective.clone()),
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf8fafc))
+                                        .child(ticket.objective.clone()),
+                                )
+                                .child({
+                                    let now = now_ms();
+                                    let created_rel = format_relative_ago(ticket.created_at_ms, now);
+                                    let updated_rel = format_relative_ago(ticket.updated_at_ms, now);
+                                    let elapsed_ms = ticket_effective_duration_ms(ticket, now);
+                                    let model_label = ticket
+                                        .last_model_id
+                                        .as_deref()
+                                        .map(short_model_name);
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .text_xs()
+                                        .text_color(rgb(0x94a3b8))
+                                        .when_some(model_label, |this, m| {
+                                            this.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x1e293b))
+                                                    .border_1()
+                                                    .border_color(rgb(0x334155))
+                                                    .text_color(rgb(0x7dd3fc))
+                                                    .child(format!("🤖 {m}")),
+                                            )
+                                        })
+                                        .child(format!(
+                                            "Created {created_rel} • Updated {updated_rel}"
+                                        ))
+                                        .when(elapsed_ms > 0, |this| {
+                                            this.child(format!(
+                                                "• Runtime {}",
+                                                format_duration_ms(elapsed_ms)
+                                            ))
+                                        })
+                                }),
                         )
                         // Row 3: Compact KPI Dashboard Strip
-                        .child(
+                        .child({
+                            let now = now_ms();
+                            let elapsed_ms = ticket_effective_duration_ms(ticket, now);
+                            let iter_val = if elapsed_ms > 0 {
+                                format!(
+                                    "Iter {} • {}",
+                                    ticket.current_iteration,
+                                    format_duration_ms(elapsed_ms)
+                                )
+                            } else {
+                                format!("Iter {}", ticket.current_iteration)
+                            };
+                            let total_tok = ticket.usage.total_tokens();
+                            let usage_val = if total_tok > 0 {
+                                format_tokens(total_tok)
+                            } else if ticket.usage.llm_calls > 0 {
+                                format!("{} calls", ticket.usage.llm_calls)
+                            } else {
+                                "0 tok".to_string()
+                            };
+                            let usage_sub = if ticket.usage.cost_known {
+                                format!(
+                                    "${:.4} • {} calls",
+                                    ticket.usage.estimated_cost_micros as f64 / 1_000_000.0,
+                                    ticket.usage.llm_calls
+                                )
+                            } else if total_tok > 0 {
+                                format!(
+                                    "{} in • {} out",
+                                    format_tokens(ticket.usage.input_tokens),
+                                    format_tokens(ticket.usage.output_tokens)
+                                )
+                            } else {
+                                "No LLM usage yet".to_string()
+                            };
                             div()
                                 .flex()
                                 .gap_2p5()
                                 .pt_1()
                                 .child(kpi_tile(
-                                    "ITERATION",
-                                    format!("Iter {}", ticket.current_iteration),
+                                    "ITERATION & TIME",
+                                    iter_val,
                                     if ticket.active_run_id.is_some() {
                                         "Agent running"
                                     } else {
@@ -378,27 +451,16 @@ pub fn render_detail_panel(
                                     ticket.column.accent_hex(),
                                 ))
                                 .child(kpi_tile(
-                                    "REVIEW RESULT",
+                                    "REVIEW & PLAN",
                                     match &ticket.latest_review_result {
                                         Some(r) if r.passed => "PASS".to_string(),
                                         Some(_) => "FAIL".to_string(),
-                                        None if ticket.latest_plan.is_some() => {
-                                            if plan_steps > 0 {
-                                                format!("{plan_steps} steps")
-                                            } else {
-                                                "Pending".to_string()
-                                            }
-                                        }
+                                        None if plan_steps > 0 => format!("{plan_steps} steps"),
                                         None => "Pending".to_string(),
                                     },
                                     match &ticket.latest_review_result {
-                                        Some(r) => {
-                                            if r.passed {
-                                                "Independent review passed"
-                                            } else {
-                                                "Needs rework"
-                                            }
-                                        }
+                                        Some(r) if r.passed => "Independent review passed",
+                                        Some(_) => "Needs rework",
                                         None if ticket.completion_summary.is_some() => {
                                             "Summary ready"
                                         }
@@ -420,17 +482,17 @@ pub fn render_detail_panel(
                                     0x818cf8,
                                 ))
                                 .child(kpi_tile(
-                                    "TICKET CHAT",
-                                    if chat_busy {
-                                        "Thinking…".to_string()
+                                    "USAGE & COST",
+                                    usage_val,
+                                    &usage_sub,
+                                    if ticket.usage.cost_known {
+                                        0xfbbf24
                                     } else {
-                                        format!("{} msgs", ticket.chat_history.len())
+                                        0x34d399
                                     },
-                                    "No column move",
-                                    if chat_busy { 0x38bdf8 } else { 0x34d399 },
-                                )),
-                        )
-                        // Blocked Banner (compact)
+                                ))
+                        })
+                        // Blocked Banner (rendered Markdown)
                         .when_some(ticket.blocked_reason.clone(), |this, reason| {
                             this.child(
                                 div()
@@ -440,9 +502,17 @@ pub fn render_detail_panel(
                                     .bg(rgba(0xef444422))
                                     .border_1()
                                     .border_color(rgb(0xef4444))
-                                    .text_xs()
-                                    .text_color(rgb(0xfecaca))
-                                    .child(format!("⚠ Blocked: {reason}")),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xfca5a5))
+                                            .child("⚠ Blocked"),
+                                    )
+                                    .child(render_markdown(&reason)),
                             )
                         }),
                 )
@@ -544,6 +614,10 @@ fn render_overview_tab(
         .rev()
         .collect();
 
+    let has_outcome = !ticket.artifacts.is_empty()
+        || ticket.completion_summary.is_some()
+        || ticket.latest_review_result.is_some();
+
     div()
         .id("overview-scroll-body")
         .flex_1()
@@ -553,7 +627,183 @@ fn render_overview_tab(
         .flex()
         .flex_col()
         .gap_4()
-        // Collapsible Brief & Acceptance Criteria
+        // 1. Unified Outcome Hero Card (Files Changed + Full Review Verdict + Full Completion Summary)
+        .when(has_outcome, |this| {
+            let (accent_hex, badge) = match &ticket.latest_review_result {
+                Some(r) if r.passed => (
+                    0x34d399,
+                    Some(format!("REVIEW PASS • Iter {}", r.iteration)),
+                ),
+                Some(r) => (
+                    0xf87171,
+                    Some(format!("REVIEW FAIL • Iter {}", r.iteration)),
+                ),
+                None => (
+                    0x38bdf8,
+                    if !ticket.artifacts.is_empty() {
+                        Some(format!("{} file(s) changed", ticket.artifacts.len()))
+                    } else if ticket.current_iteration > 0 {
+                        Some(format!("Iter {}", ticket.current_iteration))
+                    } else {
+                        None
+                    },
+                ),
+            };
+            let one_line = if let Some(r) = &ticket.latest_review_result {
+                summarize_one_line(
+                    if !r.summary.trim().is_empty() {
+                        &r.summary
+                    } else {
+                        &r.gap_analysis
+                    },
+                    96,
+                )
+            } else if let Some(s) = &ticket.completion_summary {
+                summarize_one_line(s, 96)
+            } else {
+                format!("{} workspace file(s) changed", ticket.artifacts.len())
+            };
+            this.child(collapsible_card(
+                "outcome-card",
+                "Outcome",
+                badge,
+                &one_line,
+                accent_hex,
+                panel.outcome_expanded,
+                cx.listener(|app, _, _, cx| app.toggle_outcome_expanded(cx)),
+                || {
+                    let has_artifacts = !ticket.artifacts.is_empty();
+                    let has_review = ticket.latest_review_result.is_some();
+                    let has_summary = ticket.completion_summary.is_some();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        // Files Changed chip strip
+                        .when(has_artifacts, |body| {
+                            body.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x94a3b8))
+                                            .child(format!(
+                                                "Files Changed ({})",
+                                                ticket.artifacts.len()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .children(ticket.artifacts.iter().map(|art| {
+                                                let (prefix, bg, fg) = match art.kind {
+                                                    ArtifactKind::Created => {
+                                                        ("+", rgba(0x10b98122), rgb(0x6ee7b7))
+                                                    }
+                                                    ArtifactKind::Modified => {
+                                                        ("~", rgba(0x38bdf822), rgb(0x7dd3fc))
+                                                    }
+                                                    ArtifactKind::Deleted => {
+                                                        ("-", rgba(0xef444422), rgb(0xfca5a5))
+                                                    }
+                                                };
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(bg)
+                                                    .border_1()
+                                                    .border_color(rgb(0x334155))
+                                                    .text_xs()
+                                                    .text_color(fg)
+                                                    .child(format!("{prefix} {}", art.path))
+                                            })),
+                                    ),
+                            )
+                        })
+                        // Full Independent Review Verdict (untruncated Markdown)
+                        .when_some(ticket.latest_review_result.as_ref(), |body, review| {
+                            let rev_color = if review.passed { 0x34d399 } else { 0xf87171 };
+                            let has_gap = !review.gap_analysis.trim().is_empty();
+                            body.child(
+                                div()
+                                    .when(has_artifacts, |d| {
+                                        d.pt_2p5().border_t_1().border_color(rgb(0x334155))
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(rev_color))
+                                            .child(if review.passed {
+                                                "Review Verdict — PASS"
+                                            } else {
+                                                "Review Verdict — FAIL"
+                                            }),
+                                    )
+                                    .child(render_markdown(if review.summary.trim().is_empty() {
+                                        "_(No review summary provided)_"
+                                    } else {
+                                        &review.summary
+                                    }))
+                                    .when(has_gap, |d| {
+                                        d.child(
+                                            div()
+                                                .pt_2()
+                                                .border_t_1()
+                                                .border_color(rgb(0x1e293b))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0xf59e0b))
+                                                        .child("Gap Analysis"),
+                                                )
+                                                .child(render_markdown(&review.gap_analysis)),
+                                        )
+                                    }),
+                            )
+                        })
+                        // Full Task Completion Summary (untruncated Markdown)
+                        .when_some(ticket.completion_summary.as_ref(), |body, summary_text| {
+                            body.child(
+                                div()
+                                    .when(has_artifacts || has_review, |d| {
+                                        d.pt_2p5().border_t_1().border_color(rgb(0x334155))
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x94a3b8))
+                                            .child("Task Completion Summary"),
+                                    )
+                                    .child(render_markdown(summary_text)),
+                            )
+                        })
+                        .when(!has_artifacts && !has_review && !has_summary, |body| {
+                            body.child(render_markdown("_(No outcome recorded yet)_"))
+                        })
+                        .into_any_element()
+                },
+            ))
+        })
+        // 2. Collapsible Brief & Acceptance Criteria (open by default in To-Do and Human Review)
         .child(collapsible_card(
             "brief-card",
             "Brief & Acceptance Criteria",
@@ -605,99 +855,7 @@ fn render_overview_tab(
                     .into_any_element()
             },
         ))
-        // Collapsible Task Completion Summary
-        .when_some(ticket.completion_summary.as_ref(), |this, summary_text| {
-            let badge = if ticket.current_iteration > 0 {
-                Some(format!("Iter {}", ticket.current_iteration))
-            } else {
-                None
-            };
-            let one_line = summarize_one_line(summary_text, 96);
-            this.child(collapsible_card(
-                "completion-summary-card",
-                "Task Completion Summary",
-                badge,
-                &one_line,
-                0x34d399,
-                panel.completion_expanded,
-                cx.listener(|app, _, _, cx| app.toggle_completion_expanded(cx)),
-                || render_markdown(summary_text).into_any_element(),
-            ))
-        })
-        // Collapsible Independent Review Result
-        .when_some(ticket.latest_review_result.as_ref(), |this, review| {
-            let accent_hex = if review.passed { 0x34d399 } else { 0xf87171 };
-            let badge = Some(if review.passed {
-                format!("PASS • Iter {}", review.iteration)
-            } else {
-                format!("FAIL • Iter {}", review.iteration)
-            });
-            let preview_src = if !review.summary.trim().is_empty() {
-                review.summary.as_str()
-            } else {
-                review.gap_analysis.as_str()
-            };
-            let one_line = summarize_one_line(preview_src, 96);
-            this.child(collapsible_card(
-                "review-result-card",
-                "Review Result",
-                badge,
-                &one_line,
-                accent_hex,
-                panel.review_expanded,
-                cx.listener(|app, _, _, cx| app.toggle_review_expanded(cx)),
-                || {
-                    let has_gap = !review.gap_analysis.trim().is_empty();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(accent_hex))
-                                        .child(if review.passed {
-                                            "Verification Summary"
-                                        } else {
-                                            "Review Summary"
-                                        }),
-                                )
-                                .child(render_markdown(if review.summary.trim().is_empty() {
-                                    "_(No review summary provided)_"
-                                } else {
-                                    &review.summary
-                                })),
-                        )
-                        .when(has_gap, |body| {
-                            body.child(
-                                div()
-                                    .pt_2()
-                                    .border_t_1()
-                                    .border_color(rgb(0x334155))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf59e0b))
-                                            .child("Gap Analysis"),
-                                    )
-                                    .child(render_markdown(&review.gap_analysis)),
-                            )
-                        })
-                        .into_any_element()
-                },
-            ))
-        })
-        // Collapsible Latest Execution Plan
+        // 3. Collapsible Latest Execution Plan
         .when_some(ticket.latest_plan.as_ref(), |this, plan| {
             let steps = count_plan_steps(plan);
             let badge = if steps > 0 {
@@ -770,6 +928,7 @@ fn render_overview_tab(
                     render_trace_card(
                         ix,
                         entry,
+                        ticket.created_at_ms,
                         panel.expanded_traces.contains(&ix),
                         "recent-trace",
                         cx,
@@ -1288,6 +1447,7 @@ fn render_trace_tab(
                     render_trace_card(
                         ix,
                         entry,
+                        ticket.created_at_ms,
                         panel.expanded_traces.contains(&ix),
                         "trace-row",
                         cx,
@@ -1343,13 +1503,16 @@ fn render_chat_tab(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p_6()
+                .px_6()
+                .pt_6()
+                .pb_10()
                 .flex()
                 .flex_col()
                 .gap_3()
                 .when(ticket.chat_history.is_empty() && !chat_busy, |this| {
                     this.child(
                         div()
+                            .flex_shrink_0()
                             .p_5()
                             .rounded_lg()
                             .bg(rgb(0x1e293b))
@@ -1382,6 +1545,7 @@ fn render_chat_tab(
                     div()
                         .id(("chat-msg", ix))
                         .w_full()
+                        .flex_shrink_0()
                         .flex()
                         .justify_start()
                         .when(is_user, |this| this.justify_end())
@@ -1469,24 +1633,17 @@ fn render_chat_tab(
                                                 div()
                                                     .text_xs()
                                                     .text_color(rgb(0x93c5fd))
-                                                    .child(line.clone())
+                                                    .child(render_inline_markdown(line))
                                             })),
                                     )
                                 })
-                                .child(if is_user {
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0xf8fafc))
-                                        .child(msg.content.clone())
-                                        .into_any_element()
-                                } else {
-                                    render_markdown(&msg.content).into_any_element()
-                                }),
+                                .child(render_markdown(&msg.content)),
                         )
                 }))
                 .when(chat_busy, |this| {
                     this.child(
                         div()
+                            .flex_shrink_0()
                             .px_3p5()
                             .py_2p5()
                             .rounded_lg()
@@ -1497,11 +1654,14 @@ fn render_chat_tab(
                             .text_color(rgb(0x7dd3fc))
                             .child("● Agent is inspecting workspace & thinking…"),
                     )
-                }),
+                })
+                .child(div().h(px(16.0)).flex_shrink_0()),
         )
         // Sticky Chat Composer
         .child(
             div()
+                .flex_shrink_0()
+                .occlude()
                 .px_6()
                 .py_3p5()
                 .bg(rgb(0x0b1222))
@@ -1550,6 +1710,7 @@ fn render_chat_tab(
 fn render_trace_card(
     ix: usize,
     entry: &TraceEntry,
+    origin_ms: u64,
     expanded: bool,
     id_prefix: &'static str,
     cx: &mut Context<KanbanApp>,
@@ -1561,6 +1722,8 @@ fn render_trace_card(
     } else {
         String::new()
     };
+    let offset_ms = entry.timestamp_ms.saturating_sub(origin_ms);
+    let offset_label = format!("+{}", format_duration_ms(offset_ms));
 
     div()
         .id((id_prefix, ix))
@@ -1648,9 +1811,10 @@ fn render_trace_card(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(rgb(0x64748b))
-                        .child(format!("i{}", entry.iteration)),
+                        .child(format!("{offset_label} • i{}", entry.iteration)),
                 ),
         )
         // Expanded Body (Markdown or Terminal Code Box)
@@ -1873,3 +2037,65 @@ fn action_btn(
             on_click(ev, window, cx);
         })
 }
+
+fn ticket_effective_duration_ms(ticket: &Ticket, now: u64) -> u64 {
+    let active_extra = ticket
+        .active_run_started_ms
+        .map(|s| now.saturating_sub(s))
+        .unwrap_or(0);
+    ticket.total_duration_ms.saturating_add(active_extra)
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1_000;
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3_600 {
+        let m = total_secs / 60;
+        let s = total_secs % 60;
+        format!("{m}m {s:02}s")
+    } else {
+        let h = total_secs / 3_600;
+        let m = (total_secs % 3_600) / 60;
+        format!("{h}h {m:02}m")
+    }
+}
+
+fn format_relative_ago(ts_ms: u64, now: u64) -> String {
+    if ts_ms == 0 {
+        return "—".to_string();
+    }
+    let diff_secs = now.saturating_sub(ts_ms) / 1_000;
+    if diff_secs < 5 {
+        "just now".to_string()
+    } else if diff_secs < 60 {
+        format!("{diff_secs}s ago")
+    } else if diff_secs < 3_600 {
+        format!("{}m ago", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("{}h ago", diff_secs / 3_600)
+    } else {
+        format!("{}d ago", diff_secs / 86_400)
+    }
+}
+
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.2}M tok", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k tok", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens} tok")
+    }
+}
+
+fn short_model_name(model_id: &str) -> String {
+    let tail = model_id.rsplit('/').next().unwrap_or(model_id);
+    if tail.chars().count() > 36 {
+        let s: String = tail.chars().take(35).collect();
+        format!("{s}…")
+    } else {
+        tail.to_string()
+    }
+}
+

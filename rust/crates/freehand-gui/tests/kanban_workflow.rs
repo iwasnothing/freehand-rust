@@ -1274,3 +1274,166 @@ async fn scrum_master_generates_ticket_draft_with_workspace_context() {
     let _ = sm_task.await;
 }
 
+#[tokio::test]
+async fn artifacts_telemetry_and_memory_status_deduplication_work_end_to_end() {
+    use freehand_gui::memory::MemoryItemKind;
+    use freehand_gui::model::ArtifactKind;
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("existing.txt"), "v1\n").unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.model_id = "claude-sonnet-4".into();
+    store.update_config(cfg).unwrap();
+
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Create hello.txt and update existing.txt".into(),
+            description: "Write hello.txt and append to existing.txt".into(),
+            acceptance_criteria: "- [ ] hello.txt exists\n- [ ] existing.txt updated".into(),
+            workspace_dir: ws.clone(),
+        })
+        .unwrap();
+
+    let with_usage = |mut resp: NormalizedResponse, inp: u64, out: u64| {
+        resp.model = "claude-sonnet-4".into();
+        resp.usage = NormalizedUsage {
+            input_tokens: inp,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: out,
+            reasoning_tokens: 0,
+        };
+        resp
+    };
+
+    let llm = ScriptedLlm::new(vec![
+        // 1. Plan
+        with_usage(text_response("1. Create hello.txt\n2. Update existing.txt"), 100, 40),
+        // 2. Execute: bash creates hello.txt and modifies existing.txt
+        with_usage(
+            bash_call_response(
+                "call_1",
+                "printf 'hello\\n' > hello.txt && printf 'v2\\n' >> existing.txt",
+            ),
+            200,
+            50,
+        ),
+        // 3. Execute final completion summary
+        with_usage(
+            text_response("## Summary\n- Created `hello.txt`\n- Updated `existing.txt`"),
+            150,
+            60,
+        ),
+        // 4. Self-review PASS
+        with_usage(
+            text_response(r#"{"passed": true, "summary": "All criteria met.", "gap_analysis": ""}"#),
+            120,
+            30,
+        ),
+        // 5. Independent review PASS
+        with_usage(
+            text_response(
+                r#"{"passed": true, "summary": "Verified `hello.txt` and `existing.txt` on disk.", "gap_analysis": ""}"#,
+            ),
+            180,
+            45,
+        ),
+        // 6. Done consolidation
+        with_usage(
+            text_response(
+                r#"{"workspace_facts": ["hello.txt is created in workspace root"], "workspace_lessons": [], "global_lessons": []}"#,
+            ),
+            90,
+            25,
+        ),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+
+    wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(5)).await;
+
+    // Move to Done and trigger consolidation to verify no duplicate "Moved to Done" or "Moved to Human Review"
+    store.move_ticket_manual(&ticket.id, Column::Done).unwrap();
+    handle.consolidate_done(&ticket.id);
+    // Give consolidation worker a moment to finish
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(t) = store.get_ticket(&ticket.id) {
+            if t.trace
+                .iter()
+                .any(|e| e.title == "Consolidated memory on Done")
+            {
+                break;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    // Reload from disk to verify persistence of artifacts and telemetry
+    let reopened = BoardStore::open(tmp.path()).unwrap();
+    let loaded = reopened.get_ticket(&ticket.id).unwrap();
+
+    assert!(loaded.started_at_ms.is_some());
+    assert!(loaded.completed_at_ms.is_some());
+    assert_eq!(loaded.last_model_id.as_deref(), Some("claude-sonnet-4"));
+    assert!(loaded.usage.llm_calls >= 5);
+    assert_eq!(loaded.usage.input_tokens, 100 + 200 + 150 + 120 + 180);
+    assert_eq!(loaded.usage.output_tokens, 40 + 50 + 60 + 30 + 45);
+    assert!(loaded.usage.cost_known);
+    assert!(loaded.usage.estimated_cost_micros > 0);
+
+    assert!(
+        loaded
+            .artifacts
+            .iter()
+            .any(|a| a.path == "hello.txt" && a.kind == ArtifactKind::Created),
+        "expected hello.txt in artifacts, got {:?}",
+        loaded.artifacts
+    );
+    assert!(
+        loaded
+            .artifacts
+            .iter()
+            .any(|a| a.path == "existing.txt" && a.kind == ArtifactKind::Modified),
+        "expected existing.txt modified in artifacts, got {:?}",
+        loaded.artifacts
+    );
+
+    // Verify Memory tab has NO duplicate "Moved to Human Review" or "Moved to Done" status_change entries
+    let mem_view = reopened.memory().query_ticket_memory(&loaded, None);
+    let status_titles: Vec<&str> = mem_view
+        .ticket_items
+        .iter()
+        .filter(|i| matches!(&i.kind, MemoryItemKind::Episode(k) if k == "status_change"))
+        .map(|i| i.title.as_str())
+        .collect();
+    let human_review_count = status_titles
+        .iter()
+        .filter(|&&t| t == "Moved to Human Review")
+        .count();
+    let done_count = status_titles
+        .iter()
+        .filter(|&&t| t == "Moved to Done")
+        .count();
+    assert_eq!(
+        human_review_count, 1,
+        "expected exactly 1 'Moved to Human Review' status_change, got {status_titles:?}"
+    );
+    assert_eq!(
+        done_count, 1,
+        "expected exactly 1 'Moved to Done' status_change, got {status_titles:?}"
+    );
+}
+
+

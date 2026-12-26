@@ -173,6 +173,39 @@ pub struct ChatMessage {
     pub tool_summary: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Created,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactChange {
+    pub kind: ArtifactKind,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketUsage {
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub llm_calls: u32,
+    /// Estimated cost in micro-USD (1_000_000 = $1.00) to preserve `Eq`.
+    pub estimated_cost_micros: u64,
+    pub cost_known: bool,
+}
+
+impl TicketUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewResult {
     pub passed: bool,
@@ -203,6 +236,20 @@ pub struct Ticket {
     pub completion_summary: Option<String>,
     #[serde(default)]
     pub latest_review_result: Option<ReviewResult>,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactChange>,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub completed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub total_duration_ms: u64,
+    #[serde(default)]
+    pub active_run_started_ms: Option<u64>,
+    #[serde(default)]
+    pub last_model_id: Option<String>,
+    #[serde(default)]
+    pub usage: TicketUsage,
     #[serde(default)]
     pub trace: Vec<TraceEntry>,
     #[serde(default)]
@@ -536,6 +583,13 @@ impl BoardStore {
             latest_gap_analysis: None,
             completion_summary: None,
             latest_review_result: None,
+            artifacts: Vec::new(),
+            started_at_ms: None,
+            completed_at_ms: None,
+            total_duration_ms: 0,
+            active_run_started_ms: None,
+            last_model_id: None,
+            usage: TicketUsage::default(),
             trace: vec![TraceEntry {
                 timestamp_ms: ts,
                 iteration: 0,
@@ -590,6 +644,11 @@ impl BoardStore {
             return Ok(false);
         }
         let from = ticket.column;
+        if let Some(run_start) = ticket.active_run_started_ms.take() {
+            ticket.total_duration_ms = ticket
+                .total_duration_ms
+                .saturating_add(ts.saturating_sub(run_start));
+        }
         ticket.column = target;
         ticket.updated_at_ms = ts;
         ticket.active_run_id = None;
@@ -599,6 +658,9 @@ impl BoardStore {
         }
         if target == Column::ToDo {
             ticket.review_rejections = 0;
+        }
+        if target == Column::Done {
+            ticket.completed_at_ms.get_or_insert(ts);
         }
         ticket.trace.push(TraceEntry {
             timestamp_ms: ts,
@@ -638,6 +700,8 @@ impl BoardStore {
         ticket.column = target_column;
         ticket.active_run_id = Some(run_id.to_string());
         ticket.last_heartbeat_ms = Some(ts);
+        ticket.started_at_ms.get_or_insert(ts);
+        ticket.active_run_started_ms = Some(ts);
         ticket.updated_at_ms = ts;
         ticket.blocked_reason = None;
         ticket.trace.push(TraceEntry {
@@ -675,12 +739,20 @@ impl BoardStore {
         if ticket.active_run_id.as_deref() != Some(run_id) {
             return Ok(false);
         }
+        if let Some(run_start) = ticket.active_run_started_ms.take() {
+            ticket.total_duration_ms = ticket
+                .total_duration_ms
+                .saturating_add(ts.saturating_sub(run_start));
+        }
         let summary_title = outcome.summary_title.clone();
         ticket.column = outcome.target_column;
         ticket.active_run_id = None;
         ticket.last_heartbeat_ms = None;
         ticket.updated_at_ms = ts;
         ticket.blocked_reason = outcome.blocked_reason;
+        if matches!(outcome.target_column, Column::HumanReview | Column::Done) {
+            ticket.completed_at_ms = Some(ts);
+        }
         if outcome.increment_rejections {
             ticket.review_rejections += 1;
         }
@@ -711,6 +783,11 @@ impl BoardStore {
         let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) else {
             return Ok(false);
         };
+        if let Some(run_start) = ticket.active_run_started_ms.take() {
+            ticket.total_duration_ms = ticket
+                .total_duration_ms
+                .saturating_add(ts.saturating_sub(run_start));
+        }
         let reason = format!("Agent stalled (no update for >{timeout_secs}s)");
         ticket.column = Column::Blocked;
         ticket.active_run_id = None;
@@ -852,6 +929,76 @@ impl BoardStore {
         }
         drop(guard);
         self.bump();
+        Ok(())
+    }
+
+    pub fn set_artifacts(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        artifacts: Vec<ArtifactChange>,
+    ) -> Result<()> {
+        if artifacts.is_empty() {
+            return Ok(());
+        }
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.artifacts = artifacts;
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+                self.persist_state_locked(&guard)?;
+            }
+        }
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn record_llm_usage(
+        &self,
+        ticket_id: &str,
+        model_id: &str,
+        usage: &freehand_adapters::NormalizedUsage,
+        cost_micros: Option<u64>,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if !model_id.trim().is_empty() {
+                ticket.last_model_id = Some(model_id.trim().to_string());
+            }
+            ticket.usage.input_tokens = ticket.usage.input_tokens.saturating_add(usage.input_tokens);
+            ticket.usage.cached_tokens = ticket
+                .usage
+                .cached_tokens
+                .saturating_add(usage.cached_tokens);
+            ticket.usage.cache_write_tokens = ticket
+                .usage
+                .cache_write_tokens
+                .saturating_add(usage.cache_write_tokens);
+            ticket.usage.output_tokens = ticket
+                .usage
+                .output_tokens
+                .saturating_add(usage.output_tokens);
+            ticket.usage.reasoning_tokens = ticket
+                .usage
+                .reasoning_tokens
+                .saturating_add(usage.reasoning_tokens);
+            ticket.usage.llm_calls = ticket.usage.llm_calls.saturating_add(1);
+            if let Some(micros) = cost_micros {
+                ticket.usage.estimated_cost_micros = ticket
+                    .usage
+                    .estimated_cost_micros
+                    .saturating_add(micros);
+                ticket.usage.cost_known = true;
+            }
+            ticket.updated_at_ms = ts;
+            self.persist_state_locked(&guard)?;
+            drop(guard);
+            self.bump();
+        }
         Ok(())
     }
 

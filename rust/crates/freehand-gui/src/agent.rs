@@ -1,8 +1,10 @@
 use crate::memory::{workspace_group, GLOBAL_GROUP};
 use crate::model::{
-    now_ms, BoardStore, ChatRole, Column, KanbanConfig, ReviewResult, RunOutcome, Ticket, TraceKind,
+    now_ms, ArtifactChange, ArtifactKind, BoardStore, ChatRole, Column, KanbanConfig, ReviewResult,
+    RunOutcome, Ticket, TraceKind,
 };
 use freehand_adapters::NormalizedResponse;
+use freehand_core::{pricing, TokenRates, UsageCounts};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -293,6 +295,158 @@ async fn run_bash_async(cwd: PathBuf, cmd: String, timeout_s: i64, out_file: Pat
     }
 }
 
+/// Optional per-token USD rates for common hosted cloud models (returns None for local/unknown).
+fn lookup_model_rates(model_id: &str) -> Option<TokenRates> {
+    let m = model_id.to_ascii_lowercase();
+    let per_m = |inp: f64, cached: f64, out: f64| TokenRates {
+        input: inp / 1_000_000.0,
+        cached_input: cached / 1_000_000.0,
+        cache_write: inp * 1.25 / 1_000_000.0,
+        output: out / 1_000_000.0,
+    };
+    if m.contains("claude-opus-4") || m.contains("claude-3-opus") {
+        Some(per_m(15.0, 1.5, 75.0))
+    } else if m.contains("claude-sonnet-4") || m.contains("claude-3-5-sonnet") || m.contains("claude-3-7-sonnet") {
+        Some(per_m(3.0, 0.3, 15.0))
+    } else if m.contains("claude-haiku-4") || m.contains("claude-3-5-haiku") {
+        Some(per_m(0.8, 0.08, 4.0))
+    } else if m.contains("gpt-5") || m.contains("gpt-4.1") {
+        if m.contains("nano") {
+            Some(per_m(0.10, 0.025, 0.40))
+        } else if m.contains("mini") {
+            Some(per_m(0.40, 0.10, 1.60))
+        } else {
+            Some(per_m(2.0, 0.50, 8.0))
+        }
+    } else if m.contains("gpt-4o-mini") {
+        Some(per_m(0.15, 0.075, 0.60))
+    } else if m.contains("gpt-4o") {
+        Some(per_m(2.5, 1.25, 10.0))
+    } else if m.contains("gemini-2.5-pro") || m.contains("gemini-3-pro") {
+        Some(per_m(1.25, 0.3125, 10.0))
+    } else if m.contains("gemini-2.5-flash") || m.contains("gemini-2.0-flash") || m.contains("gemini-3-flash") {
+        Some(per_m(0.15, 0.0375, 0.60))
+    } else {
+        None
+    }
+}
+
+fn record_response_usage(
+    store: &BoardStore,
+    ticket_id: &str,
+    cfg: &KanbanConfig,
+    resp: &NormalizedResponse,
+) {
+    let model = if resp.model.trim().is_empty() || resp.model == "mock-model" {
+        cfg.model_id.as_str()
+    } else {
+        resp.model.as_str()
+    };
+    let counts = UsageCounts {
+        input_tokens: resp.usage.input_tokens,
+        cached_tokens: resp.usage.cached_tokens,
+        cache_write_tokens: resp.usage.cache_write_tokens,
+        output_tokens: resp.usage.output_tokens,
+    };
+    let rates = lookup_model_rates(model);
+    let (cost_usd, known) = pricing::compute_cost(rates.as_ref(), &counts);
+    let cost_micros = if known {
+        Some((cost_usd * 1_000_000.0).round().max(0.0) as u64)
+    } else {
+        None
+    };
+    let _ = store.record_llm_usage(ticket_id, model, &resp.usage, cost_micros);
+}
+
+const MAX_SNAPSHOT_FILES: usize = 4_000;
+const MAX_ARTIFACTS_RECORDED: usize = 50;
+
+fn should_skip_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".venv" | "venv" | "__pycache__" | ".next" | "dist"
+    )
+}
+
+/// Captures a lightweight `(size_bytes, mtime_nanos)` snapshot of files inside `root`.
+fn snapshot_workspace_files(root: &std::path::Path) -> BTreeMap<String, (u64, u128)> {
+    let mut map = BTreeMap::new();
+    if !root.is_dir() {
+        return map;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if map.len() >= MAX_SNAPSHOT_FILES {
+                return map;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if ft.is_dir() {
+                if !should_skip_dir_name(&name) {
+                    stack.push(path);
+                }
+            } else if ft.is_file() {
+                let Ok(rel) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if let Ok(meta) = entry.metadata() {
+                    let len = meta.len();
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    map.insert(rel_str, (len, mtime_ns));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn diff_workspace_snapshots(
+    before: &BTreeMap<String, (u64, u128)>,
+    after: &BTreeMap<String, (u64, u128)>,
+) -> Vec<ArtifactChange> {
+    let mut changes = Vec::new();
+    for (path, after_meta) in after {
+        match before.get(path) {
+            None => changes.push(ArtifactChange {
+                kind: ArtifactKind::Created,
+                path: path.clone(),
+            }),
+            Some(before_meta) if before_meta != after_meta => changes.push(ArtifactChange {
+                kind: ArtifactKind::Modified,
+                path: path.clone(),
+            }),
+            _ => {}
+        }
+    }
+    for path in before.keys() {
+        if !after.contains_key(path) {
+            changes.push(ArtifactChange {
+                kind: ArtifactKind::Deleted,
+                path: path.clone(),
+            });
+        }
+    }
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    changes.truncate(MAX_ARTIFACTS_RECORDED);
+    changes
+}
+
 /// Runs the Plan -> Execute -> Self-Review loop for a ticket in `InProgress`.
 pub async fn run_execution_agent(
     store: BoardStore,
@@ -373,7 +527,10 @@ pub async fn run_execution_agent(
             .invoke(&cfg, &token, plan_instructions, &plan_items, &[])
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                record_response_usage(&store, &ticket_id, &cfg, &r);
+                r
+            }
             Err(err) => {
                 let _ = store.append_trace(
                     &ticket_id,
@@ -429,6 +586,11 @@ pub async fn run_execution_agent(
             .await;
 
         // --- PHASE 2: EXECUTE ---
+        let ws_for_before = initial_ticket.workspace_dir.clone();
+        let before_snap = tokio::task::spawn_blocking(move || snapshot_workspace_files(&ws_for_before))
+            .await
+            .unwrap_or_default();
+
         let transcript_path = log_dir.join(format!("iter_{iter}_transcript.json"));
         let exec_instructions = freehand_engine::load_prompt(
             &transcript_path.to_string_lossy(),
@@ -468,7 +630,10 @@ pub async fn run_execution_agent(
                 .invoke(&cfg, &token, &exec_instructions, &items, &tools)
                 .await
             {
-                Ok(r) => r,
+                Ok(r) => {
+                    record_response_usage(&store, &ticket_id, &cfg, &r);
+                    r
+                }
                 Err(err) => {
                     let _ = store.append_trace(
                         &ticket_id,
@@ -571,6 +736,17 @@ pub async fn run_execution_agent(
             );
         }
 
+        let ws_for_after = initial_ticket.workspace_dir.clone();
+        let artifacts = tokio::task::spawn_blocking(move || {
+            let after_snap = snapshot_workspace_files(&ws_for_after);
+            diff_workspace_snapshots(&before_snap, &after_snap)
+        })
+        .await
+        .unwrap_or_default();
+        if !artifacts.is_empty() {
+            let _ = store.set_artifacts(&ticket_id, &run_id, artifacts);
+        }
+
         if !exec_summary.trim().is_empty() {
             let _ = store.set_completion_summary(&ticket_id, &run_id, exec_summary.clone());
         }
@@ -605,7 +781,10 @@ pub async fn run_execution_agent(
             .invoke(&cfg, &token, review_instructions, &review_items, &[])
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                record_response_usage(&store, &ticket_id, &cfg, &r);
+                r
+            }
             Err(err) => {
                 let _ = store.append_trace(
                     &ticket_id,
@@ -668,20 +847,10 @@ pub async fn run_execution_agent(
                     reset_rejections: false,
                     summary_title: "Moved to Agent Review".into(),
                     summary_detail: format!(
-                        "Execution agent satisfied acceptance criteria on iteration {iter}: {}",
-                        verdict.summary
+                        "Execution agent satisfied acceptance criteria on iteration {iter}."
                     ),
                 },
             );
-            if let Some(updated) = store.get_ticket(&ticket_id) {
-                store
-                    .memory()
-                    .record_ticket_status_async(
-                        updated,
-                        format!("Execution passed self-review on iter {iter}"),
-                    )
-                    .await;
-            }
             return;
         }
 
@@ -820,7 +989,10 @@ pub async fn run_review_agent(
             .invoke(&cfg, &token, &instructions, &items, &tools)
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                record_response_usage(&store, &ticket_id, &cfg, &r);
+                r
+            }
             Err(err) => {
                 let _ = store.append_trace(
                     &ticket_id,
@@ -926,7 +1098,7 @@ pub async fn run_review_agent(
                 increment_rejections: false,
                 reset_rejections: true,
                 summary_title: "Moved to Human Review".into(),
-                summary_detail: format!("Independent review passed: {}", verdict.summary),
+                summary_detail: "Independent review passed; ready for human approval.".into(),
             },
         );
         store
@@ -939,12 +1111,6 @@ pub async fn run_review_agent(
                 verdict.summary.clone(),
             )
             .await;
-        if let Some(updated) = store.get_ticket(&ticket_id) {
-            store
-                .memory()
-                .record_ticket_status_async(updated, "Independent review passed".into())
-                .await;
-        }
     } else {
         let gap = if verdict.gap_analysis.is_empty() {
             verdict.summary.clone()
@@ -1110,7 +1276,10 @@ pub async fn run_chat_turn(store: BoardStore, client: Arc<dyn LlmClient>, ticket
             .invoke(&cfg, &token, &instructions, &items, &tools)
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                record_response_usage(&store, &ticket_id, &cfg, &r);
+                r
+            }
             Err(err) => {
                 let _ = store.append_chat_message(
                     &ticket_id,
@@ -1332,7 +1501,15 @@ pub async fn run_done_consolidation(
                 l_count += 1;
             }
         }
-        let _ = mem.record_ticket_status(&ticket_clone, "Consolidated episodic memory on Done");
+        let _ = mem.record_episode(
+            &ticket_clone.id,
+            "memory_consolidator",
+            "consolidation",
+            "Consolidated memory on Done",
+            &format!(
+                "Stored {f_count} workspace fact(s) and {l_count} lesson(s) in long-term memory."
+            ),
+        );
         (f_count, l_count)
     })
     .await

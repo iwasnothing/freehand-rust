@@ -667,59 +667,70 @@ impl MemoryStore {
         Ok(ep_id)
     }
 
-    /// Updates Ticket node status metadata and appends a transition episode.
+    /// Updates Ticket node status metadata and appends a transition episode when status changes.
     pub fn record_ticket_status(&self, ticket: &Ticket, note: &str) -> Result<()> {
         let ticket_node_id = self.ensure_ticket_node(ticket)?;
         let wg = workspace_group(&ticket.workspace_dir);
         let tg = ticket_group(&ticket.id);
+        let new_status = ticket.column.slug();
+        let status_unchanged = self
+            .inner
+            .grit
+            .node(ticket_node_id)
+            .ok()
+            .flatten()
+            .and_then(|n| n.attrs.get("status").and_then(|v| v.as_str()).map(str::to_string))
+            .is_some_and(|prev| prev == new_status);
+
         let summary = format!(
             "{} | Status: {} | Criteria: {}",
             ticket.objective,
-            ticket.column.slug(),
+            new_status,
             truncate_str(&ticket.acceptance_criteria, 300)
         );
-        let ep_id = self.inner.grit.new_id();
+        let mut ops = vec![WriteItem::Op(GraphOp::UpdateNode {
+            id: ticket_node_id,
+            name: None,
+            summary: Some(summary),
+            kind: None,
+            attrs: Some(serde_json::json!({
+                "ticket_id": ticket.id,
+                "objective": ticket.objective,
+                "description": ticket.description,
+                "acceptance_criteria": ticket.acceptance_criteria,
+                "workspace_dir": ticket.workspace_dir.display().to_string(),
+                "workspace_group": wg,
+                "status": new_status,
+            })),
+        })];
+        if !status_unchanged {
+            let ep_id = self.inner.grit.new_id();
+            ops.push(WriteItem::Op(GraphOp::AddEpisode {
+                id: ep_id,
+                source: "status_transition".into(),
+                kind: "status_change".into(),
+                content: format!(
+                    "Ticket {} -> {}: {}",
+                    ticket.id,
+                    ticket.column.label(),
+                    note
+                ),
+                occurred_at: now_ts(),
+                group_id: tg,
+                metadata: Some(
+                    serde_json::json!({
+                        "title": format!("Moved to {}", ticket.column.label()),
+                        "ticket_id": ticket.id,
+                        "status": new_status,
+                    })
+                    .to_string(),
+                ),
+                mentions: vec![ticket_node_id],
+            }));
+        }
         self.inner
             .grit
-            .apply_batch(vec![
-                WriteItem::Op(GraphOp::UpdateNode {
-                    id: ticket_node_id,
-                    name: None,
-                    summary: Some(summary),
-                    kind: None,
-                    attrs: Some(serde_json::json!({
-                        "ticket_id": ticket.id,
-                        "objective": ticket.objective,
-                        "description": ticket.description,
-                        "acceptance_criteria": ticket.acceptance_criteria,
-                        "workspace_dir": ticket.workspace_dir.display().to_string(),
-                        "workspace_group": wg,
-                        "status": ticket.column.slug(),
-                    })),
-                }),
-                WriteItem::Op(GraphOp::AddEpisode {
-                    id: ep_id,
-                    source: "status_transition".into(),
-                    kind: "status_change".into(),
-                    content: format!(
-                        "Ticket {} -> {}: {}",
-                        ticket.id,
-                        ticket.column.label(),
-                        note
-                    ),
-                    occurred_at: now_ts(),
-                    group_id: tg,
-                    metadata: Some(
-                        serde_json::json!({
-                            "title": format!("Moved to {}", ticket.column.label()),
-                            "ticket_id": ticket.id,
-                            "status": ticket.column.slug(),
-                        })
-                        .to_string(),
-                    ),
-                    mentions: vec![ticket_node_id],
-                }),
-            ])
+            .apply_batch(ops)
             .map_err(|e| GuiError::Io(e.to_string()))?;
         Ok(())
     }
@@ -1408,7 +1419,7 @@ impl MemoryStore {
                 }
             }
             items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-            items
+            dedupe_status_episodes(items)
         };
 
         let ticket_items = collect_group(&tg, true);
@@ -1672,6 +1683,8 @@ impl MemoryStore {
             items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         }
 
+        let items = dedupe_status_episodes(items);
+
         let node_ids: HashSet<Uuid> = items
             .iter()
             .filter(|i| !i.kind.is_episode())
@@ -1687,6 +1700,27 @@ impl MemoryStore {
             edges_by_node,
         }
     }
+}
+
+/// Collapses consecutive duplicate `status_change` episodes with the same `(group_id, title)`
+/// (keeping the most recent entry in descending timestamp order) so pre-existing histories stay clean.
+fn dedupe_status_episodes(items: Vec<MemoryItemView>) -> Vec<MemoryItemView> {
+    let mut out: Vec<MemoryItemView> = Vec::with_capacity(items.len());
+    let mut last_status_key: Option<(String, String)> = None;
+    for item in items {
+        let is_status = matches!(&item.kind, MemoryItemKind::Episode(k) if k == "status_change");
+        if is_status {
+            let key = (item.group_id.clone(), item.title.clone());
+            if last_status_key.as_ref() == Some(&key) {
+                continue;
+            }
+            last_status_key = Some(key);
+        } else {
+            last_status_key = None;
+        }
+        out.push(item);
+    }
+    out
 }
 
 fn episode_title(ep: &Episode) -> String {
@@ -1757,6 +1791,13 @@ mod tests {
             latest_gap_analysis: None,
             completion_summary: None,
             latest_review_result: None,
+            artifacts: Vec::new(),
+            started_at_ms: None,
+            completed_at_ms: None,
+            total_duration_ms: 0,
+            active_run_started_ms: None,
+            last_model_id: None,
+            usage: crate::model::TicketUsage::default(),
             trace: Vec::new(),
             comments: Vec::new(),
             chat_history: Vec::new(),

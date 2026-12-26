@@ -582,16 +582,9 @@ impl KanbanApp {
         }
     }
 
-    pub fn toggle_completion_expanded(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_outcome_expanded(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = self.detail_panel.as_mut() {
-            panel.completion_expanded = !panel.completion_expanded;
-            cx.notify();
-        }
-    }
-
-    pub fn toggle_review_expanded(&mut self, cx: &mut Context<Self>) {
-        if let Some(panel) = self.detail_panel.as_mut() {
-            panel.review_expanded = !panel.review_expanded;
+            panel.outcome_expanded = !panel.outcome_expanded;
             cx.notify();
         }
     }
@@ -842,6 +835,7 @@ impl KanbanApp {
             })
             // Blocked reason if present
             .when_some(ticket.blocked_reason.clone(), |this, reason| {
+                let preview = crate::ui::markdown::summarize_one_line(&reason, 80);
                 this.child(
                     div()
                         .px_2()
@@ -850,7 +844,7 @@ impl KanbanApp {
                         .bg(rgba(0xef444422))
                         .text_xs()
                         .text_color(rgb(0xfca5a5))
-                        .child(truncate_label(&reason, 80)),
+                        .child(preview),
                 )
             })
             // Footer metadata

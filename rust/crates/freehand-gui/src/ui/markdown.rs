@@ -265,8 +265,58 @@ fn split_table_row(trimmed: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parses inline Markdown syntax (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[label](url)`)
-/// into plain display text plus non-overlapping, sorted GPUI `HighlightStyle` byte ranges.
+fn push_styled_inner(
+    inner: &str,
+    base_style: HighlightStyle,
+    out: &mut String,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+) {
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    let mut seg_start = out.len();
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if matches!(next, b'*' | b'`' | b'_' | b'[' | b']' | b'~' | b'\\') {
+                out.push(next as char);
+                i += 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = inner[i + 1..].find('`') {
+                let code = &inner[i + 1..i + 1 + rel_end];
+                if !code.is_empty() {
+                    if out.len() > seg_start {
+                        highlights.push((seg_start..out.len(), base_style));
+                    }
+                    let code_start = out.len();
+                    out.push_str(code);
+                    let code_end = out.len();
+                    let mut code_style = base_style;
+                    code_style.color = Some(rgb(0x7dd3fc).into());
+                    code_style.background_color = Some(rgba(0x0f172acc).into());
+                    highlights.push((code_start..code_end, code_style));
+                    i += rel_end + 2;
+                    seg_start = out.len();
+                    continue;
+                }
+            }
+        }
+        let ch = inner[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if out.len() > seg_start {
+        highlights.push((seg_start..out.len(), base_style));
+    }
+}
+
+/// Parses inline Markdown syntax (`***bold italic***`, `**bold**`, `*italic*`, `` `code` ``,
+/// `~~strike~~`, `[label](url)`, nested `` **`code`** ``, and backslash escapes) into plain
+/// display text plus non-overlapping, sorted GPUI `HighlightStyle` byte ranges.
 pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
     let mut out = String::with_capacity(input.len());
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
@@ -274,6 +324,16 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
     let mut i = 0;
 
     while i < bytes.len() {
+        // Backslash escape: \* \` \_ \[ \] \~ \\
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if matches!(next, b'*' | b'`' | b'_' | b'[' | b']' | b'~' | b'\\') {
+                out.push(next as char);
+                i += 2;
+                continue;
+            }
+        }
+
         // Inline code: `...`
         if bytes[i] == b'`' {
             if let Some(rel_end) = input[i + 1..].find('`') {
@@ -296,23 +356,44 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
             }
         }
 
+        // Bold + Italic: ***...***
+        if input[i..].starts_with("***") && i + 3 < bytes.len() {
+            if let Some(rel_end) = input[i + 3..].find("***") {
+                let inner = &input[i + 3..i + 3 + rel_end];
+                if !inner.is_empty() {
+                    push_styled_inner(
+                        inner,
+                        HighlightStyle {
+                            color: Some(rgb(0xf8fafc).into()),
+                            font_weight: Some(FontWeight::BOLD),
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                        &mut out,
+                        &mut highlights,
+                    );
+                    i += rel_end + 6;
+                    continue;
+                }
+            }
+        }
+
         // Bold: **...** or __...__
         if (input[i..].starts_with("**") || input[i..].starts_with("__")) && i + 2 < bytes.len() {
             let delim = &input[i..i + 2];
             if let Some(rel_end) = input[i + 2..].find(delim) {
                 let inner = &input[i + 2..i + 2 + rel_end];
                 if !inner.is_empty() {
-                    let start = out.len();
-                    out.push_str(inner);
-                    let end = out.len();
-                    highlights.push((
-                        start..end,
+                    push_styled_inner(
+                        inner,
                         HighlightStyle {
                             color: Some(rgb(0xf8fafc).into()),
                             font_weight: Some(FontWeight::BOLD),
                             ..Default::default()
                         },
-                    ));
+                        &mut out,
+                        &mut highlights,
+                    );
                     i += rel_end + 4;
                     continue;
                 }
@@ -324,11 +405,8 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
             if let Some(rel_end) = input[i + 2..].find("~~") {
                 let inner = &input[i + 2..i + 2 + rel_end];
                 if !inner.is_empty() {
-                    let start = out.len();
-                    out.push_str(inner);
-                    let end = out.len();
-                    highlights.push((
-                        start..end,
+                    push_styled_inner(
+                        inner,
                         HighlightStyle {
                             color: Some(rgb(0x94a3b8).into()),
                             strikethrough: Some(StrikethroughStyle {
@@ -337,7 +415,9 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
                             }),
                             ..Default::default()
                         },
-                    ));
+                        &mut out,
+                        &mut highlights,
+                    );
                     i += rel_end + 4;
                     continue;
                 }
@@ -351,11 +431,8 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
                 if let Some(close_paren) = input[after_open_paren..].find(')') {
                     let label = &input[i + 1..i + 1 + close_bracket];
                     if !label.is_empty() {
-                        let start = out.len();
-                        out.push_str(label);
-                        let end = out.len();
-                        highlights.push((
-                            start..end,
+                        push_styled_inner(
+                            label,
                             HighlightStyle {
                                 color: Some(rgb(0x38bdf8).into()),
                                 underline: Some(UnderlineStyle {
@@ -365,7 +442,9 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
                                 }),
                                 ..Default::default()
                             },
-                        ));
+                            &mut out,
+                            &mut highlights,
+                        );
                         i = after_open_paren + close_paren + 1;
                         continue;
                     }
@@ -378,16 +457,15 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
             if let Some(rel_end) = input[i + 1..].find('*') {
                 let inner = &input[i + 1..i + 1 + rel_end];
                 if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                    let start = out.len();
-                    out.push_str(inner);
-                    let end = out.len();
-                    highlights.push((
-                        start..end,
+                    push_styled_inner(
+                        inner,
                         HighlightStyle {
                             font_style: Some(FontStyle::Italic),
                             ..Default::default()
                         },
-                    ));
+                        &mut out,
+                        &mut highlights,
+                    );
                     i += rel_end + 2;
                     continue;
                 }
@@ -401,6 +479,17 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
     }
 
     (out, highlights)
+}
+
+/// Parses a GitHub-flavored task list checkbox prefix (`[x] `, `[X] `, `[ ] `).
+pub fn parse_task_checkbox(text: &str) -> Option<(bool, &str)> {
+    if let Some(rest) = text.strip_prefix("[x] ").or_else(|| text.strip_prefix("[X] ")) {
+        Some((true, rest.trim()))
+    } else if let Some(rest) = text.strip_prefix("[ ] ") {
+        Some((false, rest.trim()))
+    } else {
+        None
+    }
 }
 
 /// Strips Markdown syntax from an inline string, returning clean plain text.
@@ -425,7 +514,11 @@ pub fn summarize_one_line(input: &str, max_chars: usize) -> String {
         let cleaned = if let Some((_, h)) = parse_heading(trimmed) {
             h.to_string()
         } else if let Some((_, b)) = parse_bullet_item(raw_line) {
-            b.to_string()
+            if let Some((_, rest)) = parse_task_checkbox(b) {
+                rest.to_string()
+            } else {
+                b.to_string()
+            }
         } else if let Some((_, num, t)) = parse_numbered_item(raw_line) {
             format!("{num} {t}")
         } else if let Some(q) = trimmed.strip_prefix('>') {
@@ -451,17 +544,28 @@ pub fn summarize_one_line(input: &str, max_chars: usize) -> String {
     truncate_chars(&candidate, max_chars)
 }
 
-/// Counts numbered or bulleted items in a plan for dashboard KPI badges.
+/// Counts top-level plan steps for dashboard KPI badges.
+/// Prefers top-level numbered steps (`indent == 0`) when present so nested sub-bullets
+/// do not inflate the step count; falls back to top-level bullet items if no numbered list exists.
 pub fn count_plan_steps(plan: &str) -> usize {
-    let mut count = 0;
+    let mut top_numbered = 0usize;
+    let mut top_bullets = 0usize;
     for block in parse_markdown(plan) {
         match block {
-            MdBlock::NumberedList(items) => count += items.len(),
-            MdBlock::BulletList(items) => count += items.len(),
+            MdBlock::NumberedList(items) => {
+                top_numbered += items.iter().filter(|(indent, _, _)| *indent == 0).count();
+            }
+            MdBlock::BulletList(items) => {
+                top_bullets += items.iter().filter(|(indent, _)| *indent == 0).count();
+            }
             _ => {}
         }
     }
-    count
+    if top_numbered > 0 {
+        top_numbered
+    } else {
+        top_bullets
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -474,13 +578,19 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn render_inline(text: &str) -> StyledText {
+/// Renders inline Markdown syntax (`**bold**`, `*italic*`, `` `code` ``, `[link](url)`, etc.)
+/// into a GPUI `StyledText` for single-line / inline contexts.
+pub fn render_inline_markdown(text: &str) -> StyledText {
     let (plain, highlights) = parse_inline_styled(text);
     if highlights.is_empty() {
         StyledText::new(plain)
     } else {
         StyledText::new(plain).with_highlights(highlights)
     }
+}
+
+fn render_inline(text: &str) -> StyledText {
+    render_inline_markdown(text)
 }
 
 /// Renders a styled code/terminal block (used by Markdown fenced code blocks and Bash traces).
@@ -565,6 +675,11 @@ fn render_block(block: MdBlock) -> AnyElement {
             .gap_1()
             .children(items.into_iter().map(|(indent, text)| {
                 let pad = px((indent.min(4) * 14) as f32);
+                let (marker, marker_color, body) = match parse_task_checkbox(&text) {
+                    Some((true, rest)) => ("☑", rgb(0x34d399), rest.to_string()),
+                    Some((false, rest)) => ("☐", rgb(0x64748b), rest.to_string()),
+                    None => ("•", rgb(0x38bdf8), text),
+                };
                 div()
                     .w_full()
                     .pl(pad)
@@ -575,8 +690,8 @@ fn render_block(block: MdBlock) -> AnyElement {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x38bdf8))
-                            .child("•"),
+                            .text_color(marker_color)
+                            .child(marker),
                     )
                     .child(
                         div()
@@ -584,7 +699,7 @@ fn render_block(block: MdBlock) -> AnyElement {
                             .min_w_0()
                             .text_xs()
                             .text_color(rgb(0xe2e8f0))
-                            .child(render_inline(&text)),
+                            .child(render_inline(&body)),
                     )
             }))
             .into_any_element(),
@@ -642,6 +757,7 @@ fn render_block(block: MdBlock) -> AnyElement {
             .into_any_element(),
         MdBlock::Table { headers, rows } => div()
             .w_full()
+            .flex_shrink_0()
             .rounded_md()
             .border_1()
             .border_color(rgb(0x334155))
@@ -651,6 +767,7 @@ fn render_block(block: MdBlock) -> AnyElement {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .px_2p5()
                     .py_1p5()
                     .bg(rgb(0x1e293b))
@@ -671,6 +788,7 @@ fn render_block(block: MdBlock) -> AnyElement {
             .children(rows.into_iter().map(|row| {
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .px_2p5()
                     .py_1p5()
                     .border_b_1()
@@ -739,7 +857,28 @@ fn main() {}
             matches!(blocks[7], MdBlock::Table { ref headers, ref rows } if headers.len() == 2 && rows.len() == 1)
         );
         assert!(matches!(blocks[8], MdBlock::HorizontalRule));
-        assert_eq!(count_plan_steps(md), 4);
+        // Only counts top-level numbered steps when numbered steps exist (not nested bullets).
+        assert_eq!(count_plan_steps(md), 2);
+    }
+
+    #[test]
+    fn count_plan_steps_ignores_nested_sub_bullets() {
+        let plan = "\
+1. Create files
+   - `hello.txt`
+   - `summary.md`
+   - verify permissions
+2. Run checks
+   - `ls -la`
+   - `cat hello.txt`
+3. Summarize outcome
+   - list files
+   - report verification
+";
+        assert_eq!(count_plan_steps(plan), 3);
+
+        let bullet_only = "- Step A\n  - detail 1\n  - detail 2\n- Step B\n";
+        assert_eq!(count_plan_steps(bullet_only), 2);
     }
 
     #[test]
@@ -759,12 +898,28 @@ fn main() {}
     }
 
     #[test]
-    fn summarize_one_line_strips_markdown_and_truncates() {
+    fn inline_parsing_handles_nested_code_bold_italic_and_escapes() {
+        let (plain, highlights) = parse_inline_styled(
+            "Updated **`hello.txt`** and ***critical*** with \\*literal\\*.",
+        );
+        assert_eq!(plain, "Updated hello.txt and critical with *literal*.");
+        assert!(!plain.contains('`'));
+        for pair in highlights.windows(2) {
+            assert!(pair[0].0.end <= pair[1].0.start);
+        }
+    }
+
+    #[test]
+    fn summarize_one_line_strips_markdown_and_task_checkboxes() {
         let md = "### **Step 1:** Implement `markdown.rs` renderer\nMore details below.";
         assert_eq!(
             summarize_one_line(md, 80),
             "Step 1: Implement markdown.rs renderer"
         );
         assert_eq!(summarize_one_line(md, 15), "Step 1: Impleme…");
+        assert_eq!(
+            summarize_one_line("- [x] Verified **`hello.txt`** exists", 80),
+            "Verified hello.txt exists"
+        );
     }
 }
