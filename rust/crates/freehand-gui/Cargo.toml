@@ -11,6 +11,7 @@ freehand-engine = { path = "../freehand-engine" }
 gpui.workspace = true
 gpui_platform.workspace = true
 grit-core.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

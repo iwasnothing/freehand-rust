@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod coding;
 pub mod memory;
 pub mod model;
 pub mod scrum_master;

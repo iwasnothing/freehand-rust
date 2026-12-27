@@ -1,5 +1,10 @@
+use crate::coding::{
+    detect_test_command, detect_workspace_language, normalize_repo_url, resolve_clone_target,
+    GitHubRepoSummary, ProgrammingLanguage, TaskType,
+};
 use crate::skills::{
-    discover_workspace_skills, preset_skills, InstalledSkill, SkillSource,
+    default_coding_skill_for_language, discover_workspace_skills, preset_skills_for_task,
+    InstalledSkill, SkillSource,
 };
 use crate::ui::board::KanbanApp;
 use crate::ui::markdown::{render_markdown, summarize_one_line};
@@ -8,11 +13,13 @@ use gpui::{
     div, prelude::*, px, rgb, rgba, Context, Entity, FontWeight, MouseButton, PathPromptOptions,
 };
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillCategoryFilter {
     All,
+    BestPractice,
+    Testing,
     Workspace,
     Language,
     Ui,
@@ -22,7 +29,7 @@ pub enum SkillCategoryFilter {
 }
 
 impl SkillCategoryFilter {
-    pub const ALL: [SkillCategoryFilter; 7] = [
+    pub const GENERAL_ALL: [SkillCategoryFilter; 7] = [
         SkillCategoryFilter::All,
         SkillCategoryFilter::Workspace,
         SkillCategoryFilter::Language,
@@ -32,9 +39,27 @@ impl SkillCategoryFilter {
         SkillCategoryFilter::Docs,
     ];
 
+    pub const CODING_ALL: [SkillCategoryFilter; 6] = [
+        SkillCategoryFilter::All,
+        SkillCategoryFilter::BestPractice,
+        SkillCategoryFilter::Testing,
+        SkillCategoryFilter::Workspace,
+        SkillCategoryFilter::Quality,
+        SkillCategoryFilter::Workflow,
+    ];
+
+    pub fn for_task_type(task_type: TaskType) -> &'static [SkillCategoryFilter] {
+        match task_type {
+            TaskType::Coding => &Self::CODING_ALL,
+            TaskType::General => &Self::GENERAL_ALL,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             SkillCategoryFilter::All => "All",
+            SkillCategoryFilter::BestPractice => "Best Practice",
+            SkillCategoryFilter::Testing => "Testing",
             SkillCategoryFilter::Workspace => "Workspace",
             SkillCategoryFilter::Language => "Language",
             SkillCategoryFilter::Ui => "UI",
@@ -47,6 +72,10 @@ impl SkillCategoryFilter {
     pub fn matches(self, skill: &InstalledSkill) -> bool {
         match self {
             SkillCategoryFilter::All => true,
+            SkillCategoryFilter::BestPractice => {
+                skill.category.eq_ignore_ascii_case("Best Practice")
+            }
+            SkillCategoryFilter::Testing => skill.category.eq_ignore_ascii_case("Testing"),
             SkillCategoryFilter::Workspace => {
                 matches!(skill.source, SkillSource::Workspace { .. })
             }
@@ -60,10 +89,29 @@ impl SkillCategoryFilter {
 }
 
 pub struct CreateTicketModalState {
+    pub task_type: TaskType,
+    // Coding ticket fields
+    pub repo_url: Entity<TextInput>,
+    pub repo_branch: Entity<TextInput>,
+    pub language: ProgrammingLanguage,
+    pub detected_language: Option<ProgrammingLanguage>,
+    pub run_all_tests: bool,
+    pub test_command: Entity<TextInput>,
+    pub repo_cloned: bool,
+    pub cloning: bool,
+    pub clone_seq: u64,
+    pub clone_notice: Option<String>,
+    pub clone_error: Option<String>,
+    pub gh_picker_open: bool,
+    pub gh_loading: bool,
+    pub gh_repos: Vec<GitHubRepoSummary>,
+    pub gh_error: Option<String>,
+    // Base ticket fields
     pub objective: Entity<TextInput>,
     pub description: Entity<TextInput>,
     pub acceptance_criteria: Entity<TextInput>,
     pub workspace: Entity<TextInput>,
+    // Agent Skills
     pub skills: Vec<InstalledSkill>,
     pub available_workspace_skills: Vec<InstalledSkill>,
     pub library_open: bool,
@@ -71,6 +119,7 @@ pub struct CreateTicketModalState {
     pub skill_category: SkillCategoryFilter,
     pub preview_skill_id: Option<String>,
     pub skill_notice: Option<String>,
+    // AI draft & error state
     pub generating: bool,
     pub generation_seq: u64,
     pub error: Option<String>,
@@ -78,7 +127,24 @@ pub struct CreateTicketModalState {
 
 impl CreateTicketModalState {
     pub fn new(default_workspace: &Path, cx: &mut Context<KanbanApp>) -> Self {
-        let objective = cx.new(|cx| TextInput::new(cx, "e.g. Build CSV summary CLI", false, 1));
+        let repo_url = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "https://github.com/owner/repo or owner/repo (optional)",
+                false,
+                1,
+            )
+        });
+        let repo_branch = cx.new(|cx| TextInput::new(cx, "branch (default)", false, 1));
+        let test_command = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "Auto-detect (e.g. cargo test, npm test, pytest, go test ./...)",
+                false,
+                1,
+            )
+        });
+        let objective = cx.new(|cx| TextInput::new(cx, "e.g. Add rate limiter with unit tests", false, 1));
         let description = cx.new(|cx| {
             TextInput::new(
                 cx,
@@ -90,7 +156,7 @@ impl CreateTicketModalState {
         let acceptance_criteria = cx.new(|cx| {
             TextInput::new(
                 cx,
-                "- File X exists\n- Script exits 0 and passes tests",
+                "- Feature implemented cleanly\n- Unit & integration tests added and all tests pass",
                 true,
                 3,
             )
@@ -102,24 +168,63 @@ impl CreateTicketModalState {
             input
         });
         let skill_search = cx.new(|cx| {
-            TextInput::new(cx, "Filter preset or workspace skills...", false, 1)
+            TextInput::new(cx, "Filter best-practice or workspace skills...", false, 1)
         });
+
         let available_workspace_skills = discover_workspace_skills(default_workspace);
+        let detected_language = detect_workspace_language(default_workspace);
+        let mut skills = Vec::new();
+        let mut skill_notice = None;
+        if let Some(lang) = detected_language {
+            if let Some(bp) = default_coding_skill_for_language(lang) {
+                skill_notice = Some(format!(
+                    "Auto-loaded {} for detected {} workspace.",
+                    bp.name,
+                    lang.label()
+                ));
+                skills.push(bp);
+            }
+        }
+
         Self {
+            task_type: TaskType::Coding,
+            repo_url,
+            repo_branch,
+            language: ProgrammingLanguage::Auto,
+            detected_language,
+            run_all_tests: true,
+            test_command,
+            repo_cloned: false,
+            cloning: false,
+            clone_seq: 0,
+            clone_notice: None,
+            clone_error: None,
+            gh_picker_open: false,
+            gh_loading: false,
+            gh_repos: Vec::new(),
+            gh_error: None,
             objective,
             description,
             acceptance_criteria,
             workspace,
-            skills: Vec::new(),
+            skills,
             available_workspace_skills,
             library_open: false,
             skill_search,
             skill_category: SkillCategoryFilter::All,
             preview_skill_id: None,
-            skill_notice: None,
+            skill_notice,
             generating: false,
             generation_seq: 0,
             error: None,
+        }
+    }
+
+    pub fn effective_language(&self) -> Option<ProgrammingLanguage> {
+        if self.language != ProgrammingLanguage::Auto {
+            Some(self.language)
+        } else {
+            self.detected_language
         }
     }
 }
@@ -128,14 +233,32 @@ pub fn render_create_ticket_modal(
     modal: &CreateTicketModalState,
     cx: &mut Context<KanbanApp>,
 ) -> impl IntoElement {
+    let is_coding = modal.task_type == TaskType::Coding;
     let error = modal.error.clone();
     let generating = modal.generating;
     let objective = modal.objective.clone();
     let description = modal.description.clone();
     let acceptance_criteria = modal.acceptance_criteria.clone();
     let workspace = modal.workspace.clone();
+    let repo_url_input = modal.repo_url.clone();
+    let repo_branch_input = modal.repo_branch.clone();
+    let test_command_input = modal.test_command.clone();
     let skill_search = modal.skill_search.clone();
     let search_query = modal.skill_search.read(cx).text().trim().to_lowercase();
+
+    let ws_raw = modal.workspace.read(cx).text();
+    let ws_path = PathBuf::from(ws_raw.trim());
+    let repo_url_text = modal.repo_url.read(cx).text();
+    let effective_lang = modal.effective_language();
+    let detected_test_cmd = detect_test_command(&ws_path, effective_lang);
+
+    let clone_dest_preview = if !repo_url_text.trim().is_empty() && !modal.repo_cloned {
+        normalize_repo_url(&repo_url_text)
+            .ok()
+            .map(|n| resolve_clone_target(&ws_path, &n.repo_name).display().to_string())
+    } else {
+        None
+    };
 
     let installed_ids: HashSet<String> = modal.skills.iter().map(|s| s.id.clone()).collect();
     let preview_skill = modal
@@ -145,10 +268,17 @@ pub fn render_create_ticket_modal(
         .cloned();
     let ws_skill_count = modal.available_workspace_skills.len();
 
-    // Build combined catalog (workspace skills first, then built-in presets)
+    // Build combined catalog: for Coding tickets, language best-practice presets lead the library
     let mut catalog: Vec<InstalledSkill> = Vec::new();
-    catalog.extend(modal.available_workspace_skills.iter().cloned());
-    catalog.extend(preset_skills());
+    let presets = preset_skills_for_task(modal.task_type, effective_lang);
+    if is_coding {
+        catalog.extend(presets);
+        catalog.extend(modal.available_workspace_skills.iter().cloned());
+    } else {
+        catalog.extend(modal.available_workspace_skills.iter().cloned());
+        catalog.extend(presets);
+    }
+
     let filtered_catalog: Vec<InstalledSkill> = catalog
         .into_iter()
         .filter(|s| modal.skill_category.matches(s))
@@ -167,6 +297,33 @@ pub fn render_create_ticket_modal(
         let right = iter.next();
         catalog_rows.push((left, right));
     }
+
+    let skill_section_title = if is_coding {
+        match effective_lang {
+            Some(lang) => format!("Coding Best-Practice Skills ({})", lang.label()),
+            None => "Coding Best-Practice Skills".to_string(),
+        }
+    } else {
+        "Agent Skills (Optional)".to_string()
+    };
+
+    let preset_btn_label = if modal.library_open {
+        if is_coding {
+            "▾ Best-Practice Library"
+        } else {
+            "▾ Preset Library"
+        }
+    } else if is_coding {
+        "+ Best-Practice Library"
+    } else {
+        "+ Preset Library"
+    };
+
+    let submit_label = if is_coding {
+        "Create Coding Ticket -> To-Do"
+    } else {
+        "Create Ticket -> To-Do"
+    };
 
     div()
         .id("create-ticket-backdrop")
@@ -189,9 +346,9 @@ pub fn render_create_ticket_modal(
                 .id("create-ticket-dialog")
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .w(px(700.0))
+                .w(px(760.0))
                 .max_w_full()
-                .max_h(px(820.0))
+                .max_h(px(860.0))
                 .bg(rgb(0x1e293b))
                 .border_1()
                 .border_color(rgb(0x334155))
@@ -213,10 +370,41 @@ pub fn render_create_ticket_modal(
                         .justify_between()
                         .child(
                             div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xf8fafc))
-                                .child("Create Task Ticket"),
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf8fafc))
+                                        .child("Create Task Ticket"),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(if is_coding {
+                                            rgba(0x10b98122)
+                                        } else {
+                                            rgba(0x38bdf822)
+                                        })
+                                        .border_1()
+                                        .border_color(rgb(modal.task_type.accent_hex()))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_coding {
+                                            rgb(0x6ee7b7)
+                                        } else {
+                                            rgb(0x7dd3fc)
+                                        })
+                                        .child(format!(
+                                            "{} {}",
+                                            modal.task_type.icon(),
+                                            modal.task_type.label()
+                                        )),
+                                ),
                         )
                         .child(
                             div()
@@ -250,6 +438,129 @@ pub fn render_create_ticket_modal(
                         .flex()
                         .flex_col()
                         .gap_4()
+                        // Step 1: Task Type Selector (Coding first, General base)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xcbd5e1))
+                                                .child("Task Type"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x64748b))
+                                                .child("Select a task workflow (extends base form)"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_2p5()
+                                        .children(TaskType::ALL.into_iter().enumerate().map(
+                                            |(ix, tt)| {
+                                                let active = modal.task_type == tt;
+                                                let accent = rgb(tt.accent_hex());
+                                                div()
+                                                    .id(("task-type-card", ix))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .p_3()
+                                                    .rounded_lg()
+                                                    .bg(if active {
+                                                        if tt == TaskType::Coding {
+                                                            rgba(0x10b9811a)
+                                                        } else {
+                                                            rgba(0x38bdf81a)
+                                                        }
+                                                    } else {
+                                                        rgb(0x0f172a)
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        accent
+                                                    } else {
+                                                        rgb(0x334155)
+                                                    })
+                                                    .hover(|s| s.border_color(accent))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |app, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            app.set_create_task_type(tt, cx);
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(rgb(0xf8fafc))
+                                                                    .child(format!(
+                                                                        "{} {}",
+                                                                        tt.icon(),
+                                                                        tt.label()
+                                                                    )),
+                                                            )
+                                                            .when(active, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded_sm()
+                                                                        .bg(accent)
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            FontWeight::BOLD,
+                                                                        )
+                                                                        .text_color(rgb(0x020617))
+                                                                        .child("Selected"),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0x94a3b8))
+                                                            .child(tt.subtitle()),
+                                                    )
+                                            },
+                                        )),
+                                ),
+                        )
+                        // Step 2 (Coding only): GitHub Repo Clone + Language + Test Evaluation Setup
+                        .when(is_coding, |body| {
+                            body.child(render_coding_setup_card(
+                                modal,
+                                repo_url_input,
+                                repo_branch_input,
+                                test_command_input,
+                                clone_dest_preview,
+                                detected_test_cmd,
+                                cx,
+                            ))
+                        })
+                        // Base Form Fields: Objective, AI Draft, Description, Acceptance Criteria, Workspace
                         .child(div().flex_shrink_0().child(field_block("Objective *", objective)))
                         .child(
                             div()
@@ -262,7 +573,11 @@ pub fn render_create_ticket_modal(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(0x94a3b8))
-                                        .child("Use AI to draft Task Description & Acceptance Criteria (uses installed skills too)"),
+                                        .child(if is_coding {
+                                            "Use AI to draft Coding Description & Test-Verified Acceptance Criteria"
+                                        } else {
+                                            "Use AI to draft Task Description & Acceptance Criteria (uses installed skills too)"
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -307,7 +622,7 @@ pub fn render_create_ticket_modal(
                                 .flex_shrink_0()
                                 .child(field_block("Acceptance Criteria *", acceptance_criteria)),
                         )
-                        // Workspace Folder
+                        // Workspace Folder (Local folder or clone base/destination)
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -316,10 +631,28 @@ pub fn render_create_ticket_modal(
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xcbd5e1))
-                                        .child("Workspace Folder *"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xcbd5e1))
+                                                .child(if is_coding {
+                                                    "Local Workspace Folder *"
+                                                } else {
+                                                    "Workspace Folder *"
+                                                }),
+                                        )
+                                        .when(is_coding && modal.repo_cloned, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x6ee7b7))
+                                                    .child("✓ Linked to cloned repository"),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -376,7 +709,7 @@ pub fn render_create_ticket_modal(
                                         ),
                                 ),
                         )
-                        // Agent Skills Section
+                        // Agent Skills Section (Language Best-Practice Library when Coding)
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -405,7 +738,7 @@ pub fn render_create_ticket_modal(
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(0xe2e8f0))
-                                                        .child("Agent Skills (Optional)"),
+                                                        .child(skill_section_title),
                                                 )
                                                 .child(
                                                     div()
@@ -567,14 +900,17 @@ pub fn render_create_ticket_modal(
                                                             ),
                                                     ),
                                             )
-                                            .when_some(skill.source.path().map(|p| p.display().to_string()), |d, path_str| {
-                                                d.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x64748b))
-                                                        .child(format!("Path: {path_str}")),
-                                                )
-                                            })
+                                            .when_some(
+                                                skill.source.path().map(|p| p.display().to_string()),
+                                                |d, path_str| {
+                                                    d.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0x64748b))
+                                                            .child(format!("Path: {path_str}")),
+                                                    )
+                                                },
+                                            )
                                             .when(!skill.resource_files.is_empty(), |d| {
                                                 d.child(
                                                     div()
@@ -621,11 +957,7 @@ pub fn render_create_ticket_modal(
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(0xf8fafc))
                                                 .cursor_pointer()
-                                                .child(if modal.library_open {
-                                                    "▾ Preset Library"
-                                                } else {
-                                                    "+ Preset Library"
-                                                })
+                                                .child(preset_btn_label)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|app, _, _, cx| {
@@ -729,7 +1061,7 @@ pub fn render_create_ticket_modal(
                                                 ),
                                         ),
                                 )
-                                // Notice banner (import feedback or error)
+                                // Notice banner (import feedback or auto-loaded language skill)
                                 .when_some(modal.skill_notice.clone(), |this, note| {
                                     let is_err = note.starts_with("Failed")
                                         || note.starts_with("No ")
@@ -755,6 +1087,8 @@ pub fn render_create_ticket_modal(
                                 })
                                 // Collapsible Preset & Workspace Skill Library Picker
                                 .when(modal.library_open, |this| {
+                                    let categories =
+                                        SkillCategoryFilter::for_task_type(modal.task_type);
                                     this.child(
                                         div()
                                             .pt_2p5()
@@ -771,8 +1105,9 @@ pub fn render_create_ticket_modal(
                                                     .flex_wrap()
                                                     .gap_1p5()
                                                     .children(
-                                                        SkillCategoryFilter::ALL
-                                                            .into_iter()
+                                                        categories
+                                                            .iter()
+                                                            .copied()
                                                             .enumerate()
                                                             .map(|(i, cat)| {
                                                                 let active =
@@ -931,13 +1266,23 @@ pub fn render_create_ticket_modal(
                                 .px_4()
                                 .py_2()
                                 .rounded_md()
-                                .bg(rgb(0x0284c7))
-                                .hover(|s| s.bg(rgb(0x0369a1)))
+                                .bg(if is_coding {
+                                    rgb(0x059669)
+                                } else {
+                                    rgb(0x0284c7)
+                                })
+                                .hover(|s| {
+                                    if is_coding {
+                                        s.bg(rgb(0x047857))
+                                    } else {
+                                        s.bg(rgb(0x0369a1))
+                                    }
+                                })
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xffffff))
                                 .cursor_pointer()
-                                .child("Create Ticket -> To-Do")
+                                .child(submit_label)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -947,6 +1292,484 @@ pub fn render_create_ticket_modal(
                                 ),
                         ),
                 ),
+        )
+}
+
+fn render_coding_setup_card(
+    modal: &CreateTicketModalState,
+    repo_url_input: Entity<TextInput>,
+    repo_branch_input: Entity<TextInput>,
+    test_command_input: Entity<TextInput>,
+    clone_dest_preview: Option<String>,
+    detected_test_cmd: Option<String>,
+    cx: &mut Context<KanbanApp>,
+) -> impl IntoElement {
+    let cloning = modal.cloning;
+    let gh_loading = modal.gh_loading;
+
+    div()
+        .flex_shrink_0()
+        .p_3p5()
+        .rounded_lg()
+        .bg(rgb(0x0f172a))
+        .border_1()
+        .border_color(rgba(0x10b98166))
+        .flex()
+        .flex_col()
+        .gap_3()
+        // Card Header
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x6ee7b7))
+                                .child("💻 Coding Ticket Setup"),
+                        )
+                        .when(modal.repo_cloned, |d| {
+                            d.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgba(0x10b98122))
+                                    .text_xs()
+                                    .text_color(rgb(0x6ee7b7))
+                                    .child("✓ Repo Cloned"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("GitHub clone • language skills • full test gate"),
+                ),
+        )
+        // Sub-section A: GitHub Repository URL + Branch + Browse GitHub + Clone
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xcbd5e1))
+                                .child("GitHub Repository (Clone to Local)"),
+                        )
+                        .child(
+                            div()
+                                .id("browse-github-repos-btn")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(if modal.gh_picker_open {
+                                    rgb(0x334155)
+                                } else {
+                                    rgb(0x1e293b)
+                                })
+                                .border_1()
+                                .border_color(rgb(0x334155))
+                                .hover(|s| s.border_color(rgb(0x38bdf8)))
+                                .text_xs()
+                                .text_color(rgb(0x7dd3fc))
+                                .cursor_pointer()
+                                .child(if gh_loading {
+                                    "Loading GitHub repos…"
+                                } else if modal.gh_picker_open {
+                                    "▾ Hide GitHub Repos"
+                                } else {
+                                    "🐙 Choose from GitHub…"
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.toggle_github_repo_picker(cx);
+                                    }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(repo_url_input))
+                        .child(div().w(px(136.0)).flex_shrink_0().child(repo_branch_input))
+                        .child(
+                            div()
+                                .id("clone-github-repo-btn")
+                                .flex_shrink_0()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(if cloning {
+                                    rgb(0x475569)
+                                } else {
+                                    rgb(0x059669)
+                                })
+                                .hover(|s| {
+                                    if cloning {
+                                        s
+                                    } else {
+                                        s.bg(rgb(0x047857))
+                                    }
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .child(if cloning { "Cloning…" } else { "Clone Now" })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.clone_create_github_repo(cx);
+                                    }),
+                                ),
+                        ),
+                )
+                // Optional inline GitHub Repo Picker (from `gh repo list`)
+                .when(modal.gh_picker_open, |d| {
+                    d.child(
+                        div()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(rgb(0x020617))
+                            .border_1()
+                            .border_color(rgb(0x334155))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .when(gh_loading, |box_div| {
+                                box_div.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x94a3b8))
+                                        .child("Fetching your GitHub repositories via `gh`…"),
+                                )
+                            })
+                            .when_some(modal.gh_error.clone(), |box_div, err| {
+                                box_div.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xfbbf24))
+                                        .child(err),
+                                )
+                            })
+                            .when(!gh_loading && modal.gh_error.is_none() && modal.gh_repos.is_empty(), |box_div| {
+                                box_div.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x64748b))
+                                        .child("No GitHub repositories found for this account."),
+                                )
+                            })
+                            .when(!modal.gh_repos.is_empty(), |box_div| {
+                                box_div.child(
+                                    div()
+                                        .id("gh-repo-list-scroll")
+                                        .max_h(px(150.0))
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children(modal.gh_repos.iter().enumerate().map(
+                                            |(ix, repo)| {
+                                                let repo_clone = repo.clone();
+                                                let desc = summarize_one_line(&repo.description, 68);
+                                                div()
+                                                    .id(("gh-repo-option", ix))
+                                                    .flex_shrink_0()
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .rounded_md()
+                                                    .bg(rgb(0x0f172a))
+                                                    .border_1()
+                                                    .border_color(rgb(0x1e293b))
+                                                    .hover(|s| {
+                                                        s.bg(rgb(0x1e293b))
+                                                            .border_color(rgb(0x38bdf8))
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |app, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            app.select_github_repo(
+                                                                repo_clone.clone(),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(rgb(0xf8fafc))
+                                                                    .child(
+                                                                        repo.name_with_owner.clone(),
+                                                                    ),
+                                                            )
+                                                            .when(!desc.is_empty(), |sub| {
+                                                                sub.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(rgb(0x94a3b8))
+                                                                        .child(desc),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .when_some(
+                                                        repo.primary_language.clone(),
+                                                        |row, lang_name| {
+                                                            row.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded_sm()
+                                                                    .bg(rgba(0x10b98122))
+                                                                    .text_xs()
+                                                                    .text_color(rgb(0x6ee7b7))
+                                                                    .child(lang_name),
+                                                            )
+                                                        },
+                                                    )
+                                            },
+                                        )),
+                                )
+                            }),
+                    )
+                })
+                // Clone target hint / notice / error
+                .when_some(clone_dest_preview, |d, dest| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x64748b))
+                            .child(format!(
+                                "Target folder: {dest} (click Clone Now to inspect immediately, or submit to auto-clone when agent starts)"
+                            )),
+                    )
+                })
+                .when_some(modal.clone_notice.clone(), |d, note| {
+                    d.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgba(0x10b98122))
+                            .text_xs()
+                            .text_color(rgb(0x6ee7b7))
+                            .child(note),
+                    )
+                })
+                .when_some(modal.clone_error.clone(), |d, err| {
+                    d.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgba(0xef444422))
+                            .text_xs()
+                            .text_color(rgb(0xfca5a5))
+                            .child(err),
+                    )
+                }),
+        )
+        // Sub-section B: Programming Language Selector (Drives Best-Practice Preset Skills)
+        .child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(0x1e293b))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xcbd5e1))
+                                .child("Programming Language"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x64748b))
+                                .child("Sets language best-practice presets & test runner"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(ProgrammingLanguage::ALL.into_iter().enumerate().map(
+                            |(ix, lang)| {
+                                let active = modal.language == lang;
+                                let label = if lang == ProgrammingLanguage::Auto {
+                                    match modal.detected_language {
+                                        Some(det) => format!("Auto ({})", det.short_label()),
+                                        None => "Auto-detect".to_string(),
+                                    }
+                                } else {
+                                    lang.label().to_string()
+                                };
+                                div()
+                                    .id(("coding-lang-pill", ix))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(if active {
+                                        rgba(0x10b98133)
+                                    } else {
+                                        rgb(0x1e293b)
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        rgb(0x10b981)
+                                    } else {
+                                        rgb(0x334155)
+                                    })
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        rgb(0xa7f3d0)
+                                    } else {
+                                        rgb(0x94a3b8)
+                                    })
+                                    .cursor_pointer()
+                                    .child(label)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            cx.stop_propagation();
+                                            app.set_create_coding_language(lang, cx);
+                                        }),
+                                    )
+                            },
+                        )),
+                ),
+        )
+        // Sub-section C: Automated Test Suite Evaluation Gate
+        .child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(0x1e293b))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("toggle-run-all-tests")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if modal.run_all_tests {
+                                    rgba(0x10b98122)
+                                } else {
+                                    rgb(0x1e293b)
+                                })
+                                .border_1()
+                                .border_color(if modal.run_all_tests {
+                                    rgb(0x10b981)
+                                } else {
+                                    rgb(0x334155)
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if modal.run_all_tests {
+                                    rgb(0x6ee7b7)
+                                } else {
+                                    rgb(0x94a3b8)
+                                })
+                                .cursor_pointer()
+                                .child(if modal.run_all_tests {
+                                    "☑ Evaluation runs all tests (Required to pass)"
+                                } else {
+                                    "☐ Evaluation runs all tests (Disabled)"
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.toggle_create_run_all_tests(cx);
+                                    }),
+                                ),
+                        )
+                        .when_some(detected_test_cmd, |d, cmd| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(format!("Default: {}", summarize_one_line(&cmd, 34))),
+                            )
+                        }),
+                )
+                .when(modal.run_all_tests, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("Test Command Override (optional — leave blank to auto-detect)"),
+                            )
+                            .child(test_command_input),
+                    )
+                }),
         )
 }
 

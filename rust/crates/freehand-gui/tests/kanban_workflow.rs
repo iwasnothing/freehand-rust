@@ -1255,6 +1255,7 @@ async fn scrum_master_generates_ticket_draft_with_workspace_context() {
         existing_description: String::new(),
         existing_acceptance_criteria: String::new(),
         skills: Vec::new(),
+        ..Default::default()
     });
     let draft = tokio::time::timeout(Duration::from_secs(5), rx)
         .await
@@ -1479,6 +1480,7 @@ async fn installed_skills_persist_and_inject_into_agent_and_draft_prompts() {
         existing_description: String::new(),
         existing_acceptance_criteria: String::new(),
         skills: installed.clone(),
+        ..Default::default()
     });
     let _draft = tokio::time::timeout(Duration::from_secs(5), rx)
         .await
@@ -1539,6 +1541,235 @@ async fn installed_skills_persist_and_inject_into_agent_and_draft_prompts() {
         .iter()
         .any(|t| t.title.contains("Loaded 2 installed skill(s)")));
 }
+
+#[tokio::test]
+async fn coding_ticket_auto_clones_repo_loads_language_skill_and_enforces_test_gate() {
+    use freehand_gui::coding::{CodingTicketConfig, ProgrammingLanguage, TaskType};
+    use std::process::Command;
+
+    let tmp = tempdir().unwrap();
+
+    // 1. Create a real local Python git repository with a failing unit test
+    let origin = tmp.path().join("calc-repo");
+    std::fs::create_dir_all(&origin).unwrap();
+    std::fs::write(origin.join("pyproject.toml"), "[project]\nname = \"calc\"\n").unwrap();
+    std::fs::write(
+        origin.join("calc.py"),
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("test_calc.py"),
+        "import unittest\nfrom calc import add\n\nclass TestCalc(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+    )
+    .unwrap();
+
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&origin)
+        .status()
+        .unwrap()
+        .success());
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(&origin)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "Test User"])
+        .current_dir(&origin)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(&origin)
+        .status()
+        .unwrap();
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "initial buggy calc"])
+        .current_dir(&origin)
+        .status()
+        .unwrap()
+        .success());
+
+    let clone_base = tmp.path().join("clones");
+    std::fs::create_dir_all(&clone_base).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.max_iterations = 3;
+    store.update_config(cfg).unwrap();
+
+    // 2. Create a Coding ticket pointing to the Git repo (not yet cloned; language Auto)
+    let ticket = store
+        .create_ticket_with_options(
+            NewTicketInput {
+                objective: "Fix add() bug in calc.py".into(),
+                description: "Ensure calc.add returns a + b".into(),
+                acceptance_criteria: "- add(2, 3) returns 5\n- All unit tests pass".into(),
+                workspace_dir: clone_base.clone(),
+            },
+            TaskType::Coding,
+            Some(CodingTicketConfig {
+                repo_url: Some(format!("file://{}", origin.display())),
+                branch: None,
+                language: ProgrammingLanguage::Auto,
+                detected_language: None,
+                run_all_tests: true,
+                test_command: Some("python3 -m unittest discover".into()),
+                repo_cloned: false,
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(ticket.is_coding());
+
+    let llm = ScriptedLlm::new(vec![
+        // Iter 1: agent forgets to fix calc.py, self-review mistakenly says passed=true,
+        // but automated test suite FAILS and forces iteration 2!
+        text_response("1. Inspect calc.py"),
+        text_response("Reviewed calc.py without edits."),
+        text_response(r#"{"passed": true, "summary": "Looks fine", "gap_analysis": ""}"#),
+        // Iter 2: agent fixes calc.py -> automated test suite PASSES -> moves to AgentReview
+        text_response("1. Fix add() to return a + b\n2. Run unittest"),
+        bash_call_response(
+            "fix_1",
+            "printf 'def add(a: int, b: int) -> int:\\n    return a + b\\n' > calc.py",
+        ),
+        text_response("Fixed calc.py so add(a, b) returns a + b."),
+        text_response(r#"{"passed": true, "summary": "Fixed and tested", "gap_analysis": ""}"#),
+        // Independent Review Agent: automated test suite runs and PASSES -> HumanReview
+        text_response(r#"{"passed": true, "summary": "Verified fix and all unit tests pass.", "gap_analysis": ""}"#),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm.clone());
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+    wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(10)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    // Reload from disk and verify full Coding ticket persistence & lifecycle
+    let reopened = BoardStore::open(tmp.path()).unwrap();
+    let loaded = reopened.get_ticket(&ticket.id).unwrap();
+    assert_eq!(loaded.task_type, TaskType::Coding);
+    assert_eq!(loaded.workspace_dir, clone_base.join("calc-repo"));
+    assert!(loaded.workspace_dir.join(".git").exists());
+
+    let coding = loaded.coding.as_ref().expect("coding config persisted");
+    assert!(coding.repo_cloned);
+    assert_eq!(coding.detected_language, Some(ProgrammingLanguage::Python));
+
+    // Auto-loaded Python Best Practices preset skill was persisted and injected into prompts
+    assert!(loaded
+        .skills
+        .iter()
+        .any(|s| s.id == "preset:coding-python-best-practices"));
+
+    // Must have iterated twice because Iter 1 failed the real test gate
+    assert_eq!(loaded.current_iteration, 2);
+    let latest_eval = loaded
+        .latest_test_evaluation
+        .as_ref()
+        .expect("test evaluation recorded");
+    assert!(latest_eval.passed);
+    assert_eq!(latest_eval.exit_code, 0);
+
+    // Trace should record both failing and passing TestRun entries
+    let test_traces: Vec<&str> = loaded
+        .trace
+        .iter()
+        .filter(|e| e.kind == TraceKind::TestRun)
+        .map(|e| e.title.as_str())
+        .collect();
+    assert!(
+        test_traces.iter().any(|t| t.contains("FAIL")),
+        "expected failing test trace in iter 1, got {test_traces:?}"
+    );
+    assert!(
+        test_traces.iter().any(|t| t.contains("PASS")),
+        "expected passing test trace, got {test_traces:?}"
+    );
+
+    let prompts = llm.recorded_prompts();
+    assert!(
+        prompts[0].contains("Python Best Coding Practices"),
+        "expected auto-loaded Python best practices in plan prompt"
+    );
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("Automated full test suite FAILED")),
+        "expected Iter 2 prompt to include Iter 1 test failure gap"
+    );
+}
+
+#[tokio::test]
+async fn coding_ticket_independent_review_rejects_when_tests_fail() {
+    use freehand_gui::coding::{CodingTicketConfig, ProgrammingLanguage, TaskType};
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("broken-tests");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.max_review_rejections = 1;
+    store.update_config(cfg).unwrap();
+
+    let ticket = store
+        .create_ticket_with_options(
+            NewTicketInput {
+                objective: "Verify independent test gate".into(),
+                description: "Tests are failing".into(),
+                acceptance_criteria: "- All tests pass".into(),
+                workspace_dir: ws,
+            },
+            TaskType::Coding,
+            Some(CodingTicketConfig {
+                repo_url: None,
+                branch: None,
+                language: ProgrammingLanguage::Rust,
+                detected_language: Some(ProgrammingLanguage::Rust),
+                run_all_tests: true,
+                test_command: Some("echo 'test_broken FAILED'; exit 1".into()),
+                repo_cloned: false,
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+
+    // Place directly into AgentReview to isolate independent review test gating
+    store
+        .move_ticket_manual(&ticket.id, Column::AgentReview)
+        .unwrap();
+
+    // Even if the review LLM returns passed=true, the test gate MUST reject it!
+    let llm = ScriptedLlm::new(vec![text_response(
+        r#"{"passed": true, "summary": "LGTM", "gap_analysis": ""}"#,
+    )]);
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+
+    // With max_review_rejections = 1, rejection moves directly to Blocked instead of HumanReview
+    wait_for_column(&store, &ticket.id, Column::Blocked, Duration::from_secs(5)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let final_ticket = store.get_ticket(&ticket.id).unwrap();
+    let review = final_ticket
+        .latest_review_result
+        .as_ref()
+        .expect("review result saved");
+    assert!(!review.passed);
+    assert!(review.gap_analysis.contains("test_broken FAILED"));
+    let eval = final_ticket
+        .latest_test_evaluation
+        .as_ref()
+        .expect("test eval saved");
+    assert!(!eval.passed);
+    assert_eq!(eval.exit_code, 1);
+}
+
 
 
 

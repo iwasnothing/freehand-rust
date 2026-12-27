@@ -1,3 +1,6 @@
+use crate::coding::{
+    CodingTicketConfig, ProgrammingLanguage, TaskType, TestEvaluationResult,
+};
 use crate::memory::{ticket_group, MemoryStore};
 use crate::skills::InstalledSkill;
 use serde::{Deserialize, Serialize};
@@ -98,6 +101,7 @@ pub enum TraceKind {
     Step,
     ToolCall,
     ToolOutput,
+    TestRun,
     SelfReview,
     AgentReview,
     GapAnalysis,
@@ -114,6 +118,7 @@ impl TraceKind {
             TraceKind::Step => "STEP",
             TraceKind::ToolCall => "BASH",
             TraceKind::ToolOutput => "OUTPUT",
+            TraceKind::TestRun => "TESTS",
             TraceKind::SelfReview => "SELF-REVIEW",
             TraceKind::AgentReview => "AGENT-REVIEW",
             TraceKind::GapAnalysis => "GAP ANALYSIS",
@@ -130,6 +135,7 @@ impl TraceKind {
             TraceKind::Step => 0x818cf8,
             TraceKind::ToolCall => 0x2dd4bf,
             TraceKind::ToolOutput => 0x475569,
+            TraceKind::TestRun => 0x10b981,
             TraceKind::SelfReview => 0xa78bfa,
             TraceKind::AgentReview => 0xc084fc,
             TraceKind::GapAnalysis => 0xf59e0b,
@@ -252,6 +258,12 @@ pub struct Ticket {
     #[serde(default)]
     pub usage: TicketUsage,
     #[serde(default)]
+    pub task_type: TaskType,
+    #[serde(default)]
+    pub coding: Option<CodingTicketConfig>,
+    #[serde(default)]
+    pub latest_test_evaluation: Option<TestEvaluationResult>,
+    #[serde(default)]
     pub skills: Vec<InstalledSkill>,
     #[serde(default)]
     pub trace: Vec<TraceEntry>,
@@ -259,6 +271,26 @@ pub struct Ticket {
     pub comments: Vec<ReviewComment>,
     #[serde(default)]
     pub chat_history: Vec<ChatMessage>,
+}
+
+impl Ticket {
+    pub fn is_coding(&self) -> bool {
+        self.task_type == TaskType::Coding
+    }
+
+    pub fn coding_config(&self) -> Option<&CodingTicketConfig> {
+        if self.is_coding() {
+            self.coding.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub fn is_coding_with_tests(&self) -> bool {
+        self.coding_config()
+            .map(|c| c.run_all_tests)
+            .unwrap_or(self.is_coding())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,6 +591,16 @@ impl BoardStore {
         input: NewTicketInput,
         skills: Vec<InstalledSkill>,
     ) -> Result<Ticket> {
+        self.create_ticket_with_options(input, TaskType::General, None, skills)
+    }
+
+    pub fn create_ticket_with_options(
+        &self,
+        input: NewTicketInput,
+        task_type: TaskType,
+        coding: Option<CodingTicketConfig>,
+        skills: Vec<InstalledSkill>,
+    ) -> Result<Ticket> {
         let objective = input.objective.trim().to_string();
         let description = input.description.trim().to_string();
         let acceptance_criteria = input.acceptance_criteria.trim().to_string();
@@ -572,16 +614,42 @@ impl BoardStore {
             return Err(GuiError::Invalid("Workspace folder is required".into()));
         }
 
-        let created_detail = if skills.is_empty() {
-            "Added to To-Do queue.".to_string()
-        } else {
+        let coding = match task_type {
+            TaskType::Coding => Some(coding.unwrap_or_default()),
+            TaskType::General => None,
+        };
+
+        let mut detail_parts = vec![format!(
+            "Added {} ticket to To-Do queue.",
+            task_type.label()
+        )];
+        if let Some(c) = &coding {
+            if let Some(repo) = c.repo_display_label() {
+                detail_parts.push(format!(
+                    "GitHub repo: {repo}{}.",
+                    if c.repo_cloned {
+                        " (cloned)"
+                    } else {
+                        " (will auto-clone on start)"
+                    }
+                ));
+            }
+            if let Some(lang) = c.effective_language() {
+                detail_parts.push(format!("Language: {}.", lang.label()));
+            }
+            if c.run_all_tests {
+                detail_parts.push("Evaluation: runs full test suite.".into());
+            }
+        }
+        if !skills.is_empty() {
             let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-            format!(
-                "Added to To-Do queue with {} skill(s): {}",
+            detail_parts.push(format!(
+                "Installed {} skill(s): {}.",
                 skills.len(),
                 names.join(", ")
-            )
-        };
+            ));
+        }
+        let created_detail = detail_parts.join(" ");
 
         let ts = now_ms();
         let mut guard = self.inner.state.lock().unwrap();
@@ -612,6 +680,9 @@ impl BoardStore {
             active_run_started_ms: None,
             last_model_id: None,
             usage: TicketUsage::default(),
+            task_type,
+            coding,
+            latest_test_evaluation: None,
             skills,
             trace: vec![TraceEntry {
                 timestamp_ms: ts,
@@ -953,6 +1024,76 @@ impl BoardStore {
         drop(guard);
         self.bump();
         Ok(())
+    }
+
+    pub fn set_latest_test_evaluation(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        result: TestEvaluationResult,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.latest_test_evaluation = Some(result);
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+                self.persist_state_locked(&guard)?;
+            }
+        }
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    /// Updates a coding ticket's workspace, detected language, clone state, and auto-attached
+    /// language best-practice skills after automatic repository cloning or workspace inspection.
+    pub fn update_coding_after_setup(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        new_workspace: Option<PathBuf>,
+        detected_language: Option<ProgrammingLanguage>,
+        repo_cloned: Option<bool>,
+        auto_skills: Vec<InstalledSkill>,
+    ) -> Result<Option<Ticket>> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        let updated = if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                if let Some(ws) = new_workspace {
+                    ticket.workspace_dir = ws;
+                }
+                if let Some(coding) = ticket.coding.as_mut() {
+                    if let Some(lang) = detected_language {
+                        coding.detected_language = Some(lang);
+                    }
+                    if let Some(cloned) = repo_cloned {
+                        coding.repo_cloned = cloned;
+                    }
+                }
+                for skill in auto_skills {
+                    if !ticket.skills.iter().any(|s| s.id == skill.id) {
+                        ticket.skills.push(skill);
+                    }
+                }
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+                let snapshot = ticket.clone();
+                self.persist_state_locked(&guard)?;
+                Some(snapshot)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(guard);
+        if updated.is_some() {
+            self.bump();
+        }
+        Ok(updated)
     }
 
     pub fn set_artifacts(

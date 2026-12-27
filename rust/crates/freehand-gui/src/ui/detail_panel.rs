@@ -49,17 +49,19 @@ pub enum TraceFilter {
     Plans,
     Steps,
     Tools,
+    Tests,
     Reviews,
     Memory,
     Errors,
 }
 
 impl TraceFilter {
-    pub const ALL: [TraceFilter; 7] = [
+    pub const ALL: [TraceFilter; 8] = [
         TraceFilter::All,
         TraceFilter::Plans,
         TraceFilter::Steps,
         TraceFilter::Tools,
+        TraceFilter::Tests,
         TraceFilter::Reviews,
         TraceFilter::Memory,
         TraceFilter::Errors,
@@ -71,6 +73,7 @@ impl TraceFilter {
             TraceFilter::Plans => "Plans",
             TraceFilter::Steps => "Steps",
             TraceFilter::Tools => "Bash",
+            TraceFilter::Tests => "Tests",
             TraceFilter::Reviews => "Reviews",
             TraceFilter::Memory => "Memory",
             TraceFilter::Errors => "Errors",
@@ -83,9 +86,13 @@ impl TraceFilter {
             TraceFilter::Plans => matches!(kind, TraceKind::Plan),
             TraceFilter::Steps => matches!(kind, TraceKind::Step | TraceKind::StatusChange),
             TraceFilter::Tools => matches!(kind, TraceKind::ToolCall | TraceKind::ToolOutput),
+            TraceFilter::Tests => matches!(kind, TraceKind::TestRun),
             TraceFilter::Reviews => matches!(
                 kind,
-                TraceKind::SelfReview | TraceKind::AgentReview | TraceKind::GapAnalysis
+                TraceKind::SelfReview
+                    | TraceKind::AgentReview
+                    | TraceKind::GapAnalysis
+                    | TraceKind::TestRun
             ),
             TraceFilter::Memory => matches!(kind, TraceKind::Memory),
             TraceFilter::Errors => matches!(kind, TraceKind::Error),
@@ -235,6 +242,7 @@ pub fn render_detail_panel(
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap_2()
                                         .child(
@@ -261,6 +269,51 @@ pub fn render_detail_panel(
                                                 .text_color(accent)
                                                 .child(ticket.column.label()),
                                         )
+                                        .when_some(ticket.coding_config(), |row, coding| {
+                                            let type_lbl = match coding.effective_language() {
+                                                Some(lang) => {
+                                                    format!("💻 Coding • {}", lang.short_label())
+                                                }
+                                                None => "💻 Coding".to_string(),
+                                            };
+                                            let repo_badge = coding.repo_display_label().map(|s| {
+                                                match coding
+                                                    .branch
+                                                    .as_deref()
+                                                    .filter(|b| !b.trim().is_empty())
+                                                {
+                                                    Some(b) => format!("🐙 {s} ({b})"),
+                                                    None => format!("🐙 {s}"),
+                                                }
+                                            });
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgba(0x10b98122))
+                                                    .border_1()
+                                                    .border_color(rgba(0x10b98166))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x6ee7b7))
+                                                    .child(type_lbl),
+                                            )
+                                            .when_some(repo_badge, |r, lbl| {
+                                                r.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .bg(rgba(0x38bdf81a))
+                                                        .border_1()
+                                                        .border_color(rgba(0x38bdf855))
+                                                        .text_xs()
+                                                        .text_color(rgb(0x7dd3fc))
+                                                        .child(lbl),
+                                                )
+                                            })
+                                        })
                                         .child(
                                             div()
                                                 .px_2()
@@ -618,7 +671,8 @@ fn render_overview_tab(
 
     let has_outcome = !ticket.artifacts.is_empty()
         || ticket.completion_summary.is_some()
-        || ticket.latest_review_result.is_some();
+        || ticket.latest_review_result.is_some()
+        || ticket.latest_test_evaluation.is_some();
 
     div()
         .id("overview-scroll-body")
@@ -629,7 +683,7 @@ fn render_overview_tab(
         .flex()
         .flex_col()
         .gap_4()
-        // 1. Unified Outcome Hero Card (Files Changed + Full Review Verdict + Full Completion Summary)
+        // 1. Unified Outcome Hero Card (Files Changed + Automated Tests + Full Review Verdict + Full Completion Summary)
         .when(has_outcome, |this| {
             let (accent_hex, badge) = match &ticket.latest_review_result {
                 Some(r) if r.passed => (
@@ -640,16 +694,26 @@ fn render_overview_tab(
                     0xf87171,
                     Some(format!("REVIEW FAIL • Iter {}", r.iteration)),
                 ),
-                None => (
-                    0x38bdf8,
-                    if !ticket.artifacts.is_empty() {
-                        Some(format!("{} file(s) changed", ticket.artifacts.len()))
-                    } else if ticket.current_iteration > 0 {
-                        Some(format!("Iter {}", ticket.current_iteration))
-                    } else {
-                        None
-                    },
-                ),
+                None => match &ticket.latest_test_evaluation {
+                    Some(ev) if ev.passed => (
+                        0x34d399,
+                        Some(format!("TESTS PASS • Iter {}", ev.iteration)),
+                    ),
+                    Some(ev) => (
+                        0xf87171,
+                        Some(format!("TESTS FAIL • Iter {}", ev.iteration)),
+                    ),
+                    None => (
+                        0x38bdf8,
+                        if !ticket.artifacts.is_empty() {
+                            Some(format!("{} file(s) changed", ticket.artifacts.len()))
+                        } else if ticket.current_iteration > 0 {
+                            Some(format!("Iter {}", ticket.current_iteration))
+                        } else {
+                            None
+                        },
+                    ),
+                },
             };
             let one_line = if let Some(r) = &ticket.latest_review_result {
                 summarize_one_line(
@@ -659,6 +723,14 @@ fn render_overview_tab(
                         &r.gap_analysis
                     },
                     96,
+                )
+            } else if let Some(ev) = &ticket.latest_test_evaluation {
+                format!(
+                    "{}: `{}` (exit {}, {:.1}s)",
+                    if ev.passed { "Tests passed" } else { "Tests failed" },
+                    ev.command,
+                    ev.exit_code,
+                    ev.duration_ms as f64 / 1000.0
                 )
             } else if let Some(s) = &ticket.completion_summary {
                 summarize_one_line(s, 96)
@@ -675,6 +747,7 @@ fn render_overview_tab(
                 cx.listener(|app, _, _, cx| app.toggle_outcome_expanded(cx)),
                 || {
                     let has_artifacts = !ticket.artifacts.is_empty();
+                    let has_tests = ticket.latest_test_evaluation.is_some();
                     let has_review = ticket.latest_review_result.is_some();
                     let has_summary = ticket.completion_summary.is_some();
                     div()
@@ -729,13 +802,51 @@ fn render_overview_tab(
                                     ),
                             )
                         })
+                        // Automated Full Test Suite Evaluation (Coding tickets)
+                        .when_some(ticket.latest_test_evaluation.as_ref(), |body, eval| {
+                            let test_color = if eval.passed { 0x34d399 } else { 0xf87171 };
+                            let header_lbl = format!(
+                                "🧪 Automated Test Suite — {} (exit {}, {:.1}s)",
+                                if eval.passed { "PASS" } else { "FAIL" },
+                                eval.exit_code,
+                                eval.duration_ms as f64 / 1000.0
+                            );
+                            let code_preview = if eval.output.trim().is_empty() {
+                                format!("$ {}\n(no output)", eval.command)
+                            } else {
+                                format!("$ {}\n\n{}", eval.command, eval.output.trim())
+                            };
+                            body.child(
+                                div()
+                                    .when(has_artifacts, |d| {
+                                        d.pt_2p5().border_t_1().border_color(rgb(0x334155))
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(test_color))
+                                            .child(header_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("test-eval-output-box")
+                                            .max_h(px(220.0))
+                                            .overflow_y_scroll()
+                                            .child(render_code_box(Some("sh"), &code_preview)),
+                                    ),
+                            )
+                        })
                         // Full Independent Review Verdict (untruncated Markdown)
                         .when_some(ticket.latest_review_result.as_ref(), |body, review| {
                             let rev_color = if review.passed { 0x34d399 } else { 0xf87171 };
                             let has_gap = !review.gap_analysis.trim().is_empty();
                             body.child(
                                 div()
-                                    .when(has_artifacts, |d| {
+                                    .when(has_artifacts || has_tests, |d| {
                                         d.pt_2p5().border_t_1().border_color(rgb(0x334155))
                                     })
                                     .flex()
@@ -782,7 +893,7 @@ fn render_overview_tab(
                         .when_some(ticket.completion_summary.as_ref(), |body, summary_text| {
                             body.child(
                                 div()
-                                    .when(has_artifacts || has_review, |d| {
+                                    .when(has_artifacts || has_tests || has_review, |d| {
                                         d.pt_2p5().border_t_1().border_color(rgb(0x334155))
                                     })
                                     .flex()
@@ -798,7 +909,7 @@ fn render_overview_tab(
                                     .child(render_markdown(summary_text)),
                             )
                         })
-                        .when(!has_artifacts && !has_review && !has_summary, |body| {
+                        .when(!has_artifacts && !has_tests && !has_review && !has_summary, |body| {
                             body.child(render_markdown("_(No outcome recorded yet)_"))
                         })
                         .into_any_element()
@@ -809,9 +920,14 @@ fn render_overview_tab(
         .child(collapsible_card(
             "brief-card",
             "Brief & Acceptance Criteria",
-            None,
+            ticket.coding_config().map(|c| {
+                match c.effective_language() {
+                    Some(lang) => format!("Coding • {}", lang.short_label()),
+                    None => "Coding".to_string(),
+                }
+            }),
             &brief_summary,
-            0x94a3b8,
+            if ticket.is_coding() { 0x10b981 } else { 0x94a3b8 },
             panel.brief_expanded,
             cx.listener(|app, _, _, cx| app.toggle_brief_expanded(cx)),
             || {
@@ -819,6 +935,64 @@ fn render_overview_tab(
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .when_some(ticket.coding_config(), |body, coding| {
+                        let lang_label = coding
+                            .effective_language()
+                            .map(|l| l.label())
+                            .unwrap_or("Auto-detect");
+                        let repo_label = coding
+                            .repo_url
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|u| match coding.branch.as_deref().filter(|b| !b.trim().is_empty()) {
+                                Some(b) => format!("{u} (branch: {b})"),
+                                None => u.to_string(),
+                            })
+                            .unwrap_or_else(|| "Local workspace".to_string());
+                        let eval_label = if coding.run_all_tests {
+                            match crate::coding::resolve_coding_test_command(
+                                &ticket.workspace_dir,
+                                coding,
+                            ) {
+                                Some(cmd) => format!("Runs all tests (`{cmd}`)"),
+                                None => "Runs all tests (auto-discover)".to_string(),
+                            }
+                        } else {
+                            "Standard review (test gate disabled)".to_string()
+                        };
+                        body.child(
+                            div()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(rgb(0x0f172a))
+                                .border_1()
+                                .border_color(rgba(0x10b98144))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x6ee7b7))
+                                        .child("💻 Coding Ticket Configuration"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child(format!("Repository: {repo_label}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child(format!(
+                                            "Language: {lang_label}  •  Evaluation: {eval_label}"
+                                        )),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()

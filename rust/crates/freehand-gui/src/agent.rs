@@ -1,9 +1,15 @@
+use crate::coding::{
+    clone_repository_to_local, detect_workspace_language, resolve_coding_test_command,
+    run_test_suite, CodingTicketConfig, TaskType, TestEvaluationResult, DEFAULT_TEST_TIMEOUT_SECS,
+};
 use crate::memory::{workspace_group, GLOBAL_GROUP};
 use crate::model::{
     now_ms, ArtifactChange, ArtifactKind, BoardStore, ChatRole, Column, KanbanConfig, ReviewResult,
     RunOutcome, Ticket, TraceKind,
 };
-use crate::skills::InstalledSkill;
+use crate::skills::{
+    default_coding_skill_for_language, is_language_best_practice_preset, InstalledSkill,
+};
 use freehand_adapters::NormalizedResponse;
 use freehand_core::{pricing, TokenRates, UsageCounts};
 use serde::{Deserialize, Serialize};
@@ -326,6 +332,123 @@ fn format_installed_skills_summary(skills: &[InstalledSkill]) -> String {
         .join("\n")
 }
 
+fn format_coding_context_block(ticket: &Ticket) -> String {
+    let Some(coding) = ticket.coding_config() else {
+        return format!("Task Type: {}", ticket.task_type.label());
+    };
+    let mut lines = vec![format!("Task Type: {} (Coding Workflow)", ticket.task_type.label())];
+    if let Some(repo) = coding.repo_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        let branch_suffix = coding
+            .branch
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())
+            .map(|b| format!(" (branch: {b})"))
+            .unwrap_or_default();
+        lines.push(format!("GitHub Repository: {repo}{branch_suffix}"));
+    }
+    if let Some(lang) = coding.effective_language() {
+        lines.push(format!("Programming Language: {}", lang.label()));
+    } else {
+        lines.push("Programming Language: Auto-detect".to_string());
+    }
+    if coding.run_all_tests {
+        let cmd_note = resolve_coding_test_command(&ticket.workspace_dir, coding)
+            .map(|c| format!("`{c}`"))
+            .unwrap_or_else(|| "auto-discover and run all project tests".to_string());
+        lines.push(format!(
+            "Mandatory Evaluation Policy: Run ALL tests before passing ({cmd_note})."
+        ));
+    } else {
+        lines.push("Evaluation Policy: Standard acceptance-criteria review.".to_string());
+    }
+    lines.join("\n")
+}
+
+fn format_test_evaluation_block(eval: Option<&TestEvaluationResult>) -> String {
+    let Some(ev) = eval else {
+        return "Not run".to_string();
+    };
+    let status = if ev.passed { "PASS" } else { "FAIL" };
+    let preview = truncate_utf8(ev.output.trim(), 3_500);
+    format!(
+        "Status: {status} (exit code {}, {:.1}s)\nCommand: `{}`\nOutput:\n```\n{}\n```",
+        ev.exit_code,
+        ev.duration_ms as f64 / 1000.0,
+        ev.command,
+        if preview.is_empty() {
+            "(no output)"
+        } else {
+            &preview
+        }
+    )
+}
+
+async fn run_coding_tests_async(
+    workspace_dir: PathBuf,
+    command: String,
+    out_file: PathBuf,
+    iteration: u32,
+) -> TestEvaluationResult {
+    match tokio::task::spawn_blocking(move || {
+        run_test_suite(
+            &workspace_dir,
+            &command,
+            DEFAULT_TEST_TIMEOUT_SECS,
+            &out_file,
+            iteration,
+        )
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => TestEvaluationResult {
+            command: "(test runner join error)".into(),
+            passed: false,
+            exit_code: -1,
+            output: format!("Test runner worker error: {err}"),
+            duration_ms: 0,
+            timestamp_ms: now_ms(),
+            iteration,
+        },
+    }
+}
+
+/// Enforces that a Coding ticket with `run_all_tests` cannot pass review when the automated
+/// test suite exited non-zero.
+fn apply_test_gate(mut verdict: ReviewVerdict, test_eval: Option<&TestEvaluationResult>) -> ReviewVerdict {
+    if let Some(ev) = test_eval {
+        if !ev.passed {
+            let failure_note = format!(
+                "Automated full test suite FAILED (`{}`, exit code {}):\n{}",
+                ev.command,
+                ev.exit_code,
+                truncate_utf8(ev.output.trim(), 1_600)
+            );
+            verdict.passed = false;
+            if verdict.summary.trim().is_empty() {
+                verdict.summary = format!(
+                    "Test suite failed (`{}` exited with code {}).",
+                    ev.command, ev.exit_code
+                );
+            } else if !verdict.summary.to_ascii_lowercase().contains("test") {
+                verdict.summary = format!(
+                    "{} (Blocked by failing test suite `{}` exit {})",
+                    verdict.summary.trim(),
+                    ev.command,
+                    ev.exit_code
+                );
+            }
+            if verdict.gap_analysis.trim().is_empty() {
+                verdict.gap_analysis = failure_note;
+            } else {
+                verdict.gap_analysis =
+                    format!("{failure_note}\n\nAdditional review gaps:\n{}", verdict.gap_analysis.trim());
+            }
+        }
+    }
+    verdict
+}
+
 async fn run_bash_async(cwd: PathBuf, cmd: String, timeout_s: i64, out_file: PathBuf) -> String {
     match tokio::task::spawn_blocking(move || {
         freehand_engine::run_bash(&cwd, &cmd, timeout_s, &out_file)
@@ -490,14 +613,14 @@ fn diff_workspace_snapshots(
     changes
 }
 
-/// Runs the Plan -> Execute -> Self-Review loop for a ticket in `InProgress`.
+/// Runs the Plan -> Execute -> Test Evaluation -> Self-Review loop for a ticket in `InProgress`.
 pub async fn run_execution_agent(
     store: BoardStore,
     client: Arc<dyn LlmClient>,
     ticket_id: String,
     run_id: String,
 ) {
-    let Some(initial_ticket) = store.get_ticket(&ticket_id) else {
+    let Some(mut initial_ticket) = store.get_ticket(&ticket_id) else {
         return;
     };
     let cfg = store.config();
@@ -505,11 +628,159 @@ pub async fn run_execution_agent(
     let log_dir = store.kanban_dir().join("logs").join(&ticket_id);
     let _ = std::fs::create_dir_all(&log_dir);
 
+    // --- PHASE 0: CODING REPOSITORY CLONE & LANGUAGE AUTO-SETUP ---
+    if let Some(coding) = initial_ticket.coding_config().cloned() {
+        let needs_clone = coding
+            .repo_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            && (!coding.repo_cloned || !initial_ticket.workspace_dir.join(".git").exists());
+
+        if needs_clone {
+            let repo_url = coding.repo_url.clone().unwrap_or_default();
+            let branch = coding.branch.clone();
+            let base_ws = initial_ticket.workspace_dir.clone();
+            let _ = store.append_trace(
+                &ticket_id,
+                Some(&run_id),
+                0,
+                TraceKind::System,
+                "Cloning GitHub repository",
+                format!(
+                    "Cloning `{repo_url}`{} into workspace `{}`…",
+                    branch
+                        .as_deref()
+                        .filter(|b| !b.trim().is_empty())
+                        .map(|b| format!(" (branch `{b}`)"))
+                        .unwrap_or_default(),
+                    base_ws.display()
+                ),
+            );
+            let clone_res = tokio::task::spawn_blocking(move || {
+                clone_repository_to_local(&repo_url, branch.as_deref(), &base_ws)
+            })
+            .await;
+
+            match clone_res {
+                Ok(Ok(outcome)) => {
+                    let has_lang_skill = initial_ticket
+                        .skills
+                        .iter()
+                        .any(|s| is_language_best_practice_preset(&s.id));
+                    let eff_lang = if coding.language != crate::coding::ProgrammingLanguage::Auto {
+                        Some(coding.language)
+                    } else {
+                        outcome.detected_language
+                    };
+                    let mut auto_skills = Vec::new();
+                    if !has_lang_skill {
+                        if let Some(lang) = eff_lang {
+                            if let Some(skill) = default_coding_skill_for_language(lang) {
+                                auto_skills.push(skill);
+                            }
+                        }
+                    }
+                    if let Ok(Some(updated)) = store.update_coding_after_setup(
+                        &ticket_id,
+                        &run_id,
+                        Some(outcome.local_path.clone()),
+                        outcome.detected_language,
+                        Some(true),
+                        auto_skills,
+                    ) {
+                        initial_ticket = updated;
+                    }
+                    let lang_note = outcome
+                        .detected_language
+                        .map(|l| format!(" • Detected language: {}", l.label()))
+                        .unwrap_or_default();
+                    let _ = store.append_trace(
+                        &ticket_id,
+                        Some(&run_id),
+                        0,
+                        TraceKind::System,
+                        "Repository ready",
+                        format!("{}{lang_note}", outcome.summary),
+                    );
+                }
+                Ok(Err(err)) => {
+                    let _ = store.append_trace(
+                        &ticket_id,
+                        Some(&run_id),
+                        0,
+                        TraceKind::Error,
+                        "GitHub repository clone failed",
+                        err.clone(),
+                    );
+                    let _ = store.complete_agent_run(
+                        &ticket_id,
+                        &run_id,
+                        RunOutcome {
+                            target_column: Column::Blocked,
+                            blocked_reason: Some(format!(
+                                "Failed to clone GitHub repository: {err}"
+                            )),
+                            increment_rejections: false,
+                            reset_rejections: false,
+                            summary_title: "Moved to Blocked (repo clone failed)".into(),
+                            summary_detail: err,
+                        },
+                    );
+                    return;
+                }
+                Err(join_err) => {
+                    let msg = format!("Repository clone worker failed: {join_err}");
+                    let _ = store.complete_agent_run(
+                        &ticket_id,
+                        &run_id,
+                        RunOutcome {
+                            target_column: Column::Blocked,
+                            blocked_reason: Some(msg.clone()),
+                            increment_rejections: false,
+                            reset_rejections: false,
+                            summary_title: "Moved to Blocked (repo clone failed)".into(),
+                            summary_detail: msg,
+                        },
+                    );
+                    return;
+                }
+            }
+        } else if coding.effective_language().is_none() {
+            let ws_probe = initial_ticket.workspace_dir.clone();
+            let detected = tokio::task::spawn_blocking(move || detect_workspace_language(&ws_probe))
+                .await
+                .ok()
+                .flatten();
+            if let Some(lang) = detected {
+                let has_lang_skill = initial_ticket
+                    .skills
+                    .iter()
+                    .any(|s| is_language_best_practice_preset(&s.id));
+                let auto_skills = if !has_lang_skill {
+                    default_coding_skill_for_language(lang).into_iter().collect()
+                } else {
+                    Vec::new()
+                };
+                if let Ok(Some(updated)) = store.update_coding_after_setup(
+                    &ticket_id,
+                    &run_id,
+                    None,
+                    Some(lang),
+                    None,
+                    auto_skills,
+                ) {
+                    initial_ticket = updated;
+                }
+            }
+        }
+    }
+
     let mut prior_gap = initial_ticket.latest_gap_analysis.clone();
     let comments_block = format_comments_block(&initial_ticket);
     let chat_block = format_chat_context_block(&initial_ticket);
     let skills_block = format_installed_skills_block(&initial_ticket.skills);
     let skills_summary = format_installed_skills_summary(&initial_ticket.skills);
+    let coding_block = format_coding_context_block(&initial_ticket);
 
     if !initial_ticket.skills.is_empty() {
         let names: Vec<&str> = initial_ticket
@@ -554,9 +825,11 @@ pub async fn run_execution_agent(
         let plan_instructions = "You are a senior software engineering planning agent. \
             Produce a concise, concrete numbered execution plan to satisfy the objective and every acceptance criterion. \
             Strictly follow all Installed Agent Skills, recalled long-term memory lessons, and workspace conventions. \
+            For Coding tickets, include writing/updating tests and running the full test suite before completion. \
             If a prior gap analysis or human review comments are provided, explicitly address every single gap.";
         let plan_prompt = format!(
             "Ticket: {id}\n\
+             {coding}\n\
              Workspace: {ws}\n\
              Objective:\n{obj}\n\n\
              Task Description:\n{desc}\n\n\
@@ -569,6 +842,7 @@ pub async fn run_execution_agent(
              Iteration: {iter}/{max_iter}\n\
              Output a clear numbered step-by-step plan.",
             id = initial_ticket.id,
+            coding = coding_block,
             ws = initial_ticket.workspace_dir.display(),
             obj = initial_ticket.objective,
             desc = if initial_ticket.description.is_empty() {
@@ -663,6 +937,7 @@ pub async fn run_execution_agent(
         let tools = freehand_engine::tool_specs("user", false);
         let exec_prompt = format!(
             "Execute the following plan inside the current working directory ({ws}) using the bash tool to read, write, and verify files.\n\n\
+             {coding}\n\n\
              Objective: {obj}\n\
              Task Description: {desc}\n\
              Acceptance Criteria:\n{ac}\n\n\
@@ -673,6 +948,7 @@ pub async fn run_execution_agent(
              Execution Plan:\n{plan}\n\n\
              Execute all steps completely, verify your work in the workspace, and end with a concise Markdown completion summary covering what was changed, files modified/created, and verification performed.",
             ws = initial_ticket.workspace_dir.display(),
+            coding = coding_block,
             obj = initial_ticket.objective,
             desc = initial_ticket.description,
             ac = initial_ticket.acceptance_criteria,
@@ -816,24 +1092,74 @@ pub async fn run_execution_agent(
             let _ = store.set_completion_summary(&ticket_id, &run_id, exec_summary.clone());
         }
 
+        // --- PHASE 2.5: AUTOMATED TEST SUITE EVALUATION (Coding tickets) ---
+        let mut iter_test_eval: Option<TestEvaluationResult> = None;
+        if let Some(coding) = initial_ticket.coding_config() {
+            if coding.run_all_tests {
+                if let Some(test_cmd) =
+                    resolve_coding_test_command(&initial_ticket.workspace_dir, coding)
+                {
+                    if !store.is_run_active(&ticket_id, &run_id) {
+                        return;
+                    }
+                    let _ = store.touch_heartbeat(&ticket_id, &run_id);
+                    let test_log = log_dir.join(format!("iter_{iter}_tests.log"));
+                    let eval = run_coding_tests_async(
+                        initial_ticket.workspace_dir.clone(),
+                        test_cmd,
+                        test_log,
+                        iter,
+                    )
+                    .await;
+                    if !store.is_run_active(&ticket_id, &run_id) {
+                        return;
+                    }
+                    let _ = store.set_latest_test_evaluation(&ticket_id, &run_id, eval.clone());
+                    let status_lbl = if eval.passed { "PASS" } else { "FAIL" };
+                    let _ = store.append_trace(
+                        &ticket_id,
+                        Some(&run_id),
+                        iter,
+                        TraceKind::TestRun,
+                        format!(
+                            "Iter {iter} • Test Suite: {status_lbl} (exit {}, {:.1}s)",
+                            eval.exit_code,
+                            eval.duration_ms as f64 / 1000.0
+                        ),
+                        format!(
+                            "$ {}\n\n{}",
+                            eval.command,
+                            truncate_utf8(&eval.output, TRACE_PREVIEW_BYTES)
+                        ),
+                    );
+                    iter_test_eval = Some(eval);
+                }
+            }
+        }
+
         // --- PHASE 3: SELF-REVIEW & GAP ANALYSIS ---
         if !store.is_run_active(&ticket_id, &run_id) {
             return;
         }
         let review_instructions = "You are a strict engineering self-reviewer. \
-            Evaluate whether the work performed satisfies the objective, ALL acceptance criteria, and any Installed Agent Skills. \
+            Evaluate whether the work performed satisfies the objective, ALL acceptance criteria, any Installed Agent Skills, \
+            and (for Coding tickets) that the full test suite passes completely. \
             Respond with ONLY a JSON object: {\"passed\": true|false, \"summary\": \"...\", \"gap_analysis\": \"...\"}. \
-            If anything is missing, untested, or incorrect, set \"passed\": false and provide a concrete, actionable \"gap_analysis\".";
+            If anything is missing, untested, failing tests, or incorrect, set \"passed\": false and provide a concrete, actionable \"gap_analysis\".";
+        let test_eval_block = format_test_evaluation_block(iter_test_eval.as_ref());
         let review_prompt = format!(
-            "Objective:\n{obj}\n\n\
+            "{coding}\n\n\
+             Objective:\n{obj}\n\n\
              Task Description:\n{desc}\n\n\
              Acceptance Criteria:\n{ac}\n\n\
              Installed Agent Skills:\n{skills}\n\n\
              Human / Review Comments:\n{comments}\n\n\
              Plan Executed:\n{plan}\n\n\
              Execution Log:\n{log}\n\n\
+             Automated Full Test Suite Result:\n{tests}\n\n\
              Final Execution Summary:\n{summary}\n\n\
              Return JSON: {{\"passed\": bool, \"summary\": string, \"gap_analysis\": string}}",
+            coding = coding_block,
             obj = initial_ticket.objective,
             desc = initial_ticket.description,
             ac = initial_ticket.acceptance_criteria,
@@ -841,6 +1167,7 @@ pub async fn run_execution_agent(
             comments = comments_block,
             plan = plan_text,
             log = exec_log_lines.join("\n"),
+            tests = test_eval_block,
             summary = exec_summary,
         );
         let review_items = vec![serde_json::json!({"role": "user", "content": review_prompt})];
@@ -880,7 +1207,7 @@ pub async fn run_execution_agent(
             return;
         }
         let (review_raw, _) = extract_reply_and_tool_calls(&review_resp);
-        let verdict = parse_review_verdict(&review_raw);
+        let verdict = apply_test_gate(parse_review_verdict(&review_raw), iter_test_eval.as_ref());
 
         if verdict.passed {
             if exec_summary.trim().is_empty() && !verdict.summary.trim().is_empty() {
@@ -1022,24 +1349,74 @@ pub async fn run_review_agent(
         );
     }
 
+    // --- AUTOMATED FULL TEST SUITE EVALUATION (Coding tickets) ---
+    let mut review_test_eval: Option<TestEvaluationResult> = None;
+    if let Some(coding) = ticket.coding_config() {
+        if coding.run_all_tests {
+            if let Some(test_cmd) = resolve_coding_test_command(&ticket.workspace_dir, coding) {
+                if !store.is_run_active(&ticket_id, &run_id) {
+                    return;
+                }
+                let _ = store.touch_heartbeat(&ticket_id, &run_id);
+                let test_log = log_dir.join(format!("review_iter_{}_tests.log", ticket.current_iteration));
+                let eval = run_coding_tests_async(
+                    ticket.workspace_dir.clone(),
+                    test_cmd,
+                    test_log,
+                    ticket.current_iteration,
+                )
+                .await;
+                if !store.is_run_active(&ticket_id, &run_id) {
+                    return;
+                }
+                let _ = store.set_latest_test_evaluation(&ticket_id, &run_id, eval.clone());
+                let status_lbl = if eval.passed { "PASS" } else { "FAIL" };
+                let _ = store.append_trace(
+                    &ticket_id,
+                    Some(&run_id),
+                    ticket.current_iteration,
+                    TraceKind::TestRun,
+                    format!(
+                        "Independent Evaluation • Test Suite: {status_lbl} (exit {}, {:.1}s)",
+                        eval.exit_code,
+                        eval.duration_ms as f64 / 1000.0
+                    ),
+                    format!(
+                        "$ {}\n\n{}",
+                        eval.command,
+                        truncate_utf8(&eval.output, TRACE_PREVIEW_BYTES)
+                    ),
+                );
+                review_test_eval = Some(eval);
+            }
+        }
+    }
+
+    let coding_block = format_coding_context_block(&ticket);
+    let test_eval_block = format_test_evaluation_block(review_test_eval.as_ref());
+
     let prompt = format!(
         "Ticket: {id}\n\
+         {coding}\n\
          Workspace: {ws}\n\
          Objective:\n{obj}\n\n\
          Task Description:\n{desc}\n\n\
          Acceptance Criteria:\n{ac}\n\n\
          Installed Agent Skills:\n{skills}\n\n\
+         Automated Full Test Suite Evaluation:\n{tests}\n\n\
          Long-Term Memory Recall (Global Standards & Ticket History):\n{mem}\n\n\
          Human / Prior Comments:\n{comments}\n\n\
          Latest Execution Plan:\n{plan}\n\n\
          Task Completion Summary:\n{completion}\n\n\
-         Verify the workspace output and return the JSON review verdict.",
+         Verify the workspace output (and confirm all tests pass for Coding tickets) and return the JSON review verdict.",
         id = ticket.id,
+        coding = coding_block,
         ws = ticket.workspace_dir.display(),
         obj = ticket.objective,
         desc = ticket.description,
         ac = ticket.acceptance_criteria,
         skills = format_installed_skills_summary(&ticket.skills),
+        tests = test_eval_block,
         mem = memory_block,
         comments = format_comments_block(&ticket),
         plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
@@ -1139,7 +1516,10 @@ pub async fn run_review_agent(
     if !store.is_run_active(&ticket_id, &run_id) {
         return;
     }
-    let verdict = parse_review_verdict(&final_reply);
+    let verdict = apply_test_gate(
+        parse_review_verdict(&final_reply),
+        review_test_eval.as_ref(),
+    );
     let review_result = ReviewResult {
         passed: verdict.passed,
         summary: verdict.summary.clone(),
@@ -1279,12 +1659,14 @@ pub async fn run_chat_turn(store: BoardStore, client: Arc<dyn LlmClient>, ticket
          unless the user explicitly asks you to modify files in chat.\n\
          Do NOT assume the ticket has moved columns. Respond in clear, concise Markdown.\n\n\
          --- CURRENT TICKET STATE ---\n\
+         {coding}\n\
          Status Column: {col}\n\
          Iteration: {iter}\n\
          Objective: {obj}\n\
          Description: {desc}\n\
          Acceptance Criteria:\n{ac}\n\
          Installed Agent Skills:\n{skills}\n\
+         Latest Test Evaluation:\n{tests}\n\
          Blocked Reason: {blocked}\n\
          Latest Plan:\n{plan}\n\
          Task Completion Summary:\n{completion}\n\
@@ -1296,6 +1678,7 @@ pub async fn run_chat_turn(store: BoardStore, client: Arc<dyn LlmClient>, ticket
          {mem}",
         id = ticket.id,
         ws = ticket.workspace_dir.display(),
+        coding = format_coding_context_block(&ticket),
         col = ticket.column.label(),
         iter = ticket.current_iteration,
         obj = ticket.objective,
@@ -1306,6 +1689,7 @@ pub async fn run_chat_turn(store: BoardStore, client: Arc<dyn LlmClient>, ticket
         },
         ac = ticket.acceptance_criteria,
         skills = format_installed_skills_summary(&ticket.skills),
+        tests = format_test_evaluation_block(ticket.latest_test_evaluation.as_ref()),
         blocked = ticket.blocked_reason.as_deref().unwrap_or("None"),
         plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
         completion = ticket.completion_summary.as_deref().unwrap_or("(none)"),
@@ -1750,13 +2134,15 @@ fn format_review_result_block(ticket: &Ticket) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TicketDraftRequest {
     pub objective: String,
     pub workspace_dir: PathBuf,
     pub existing_description: String,
     pub existing_acceptance_criteria: String,
     pub skills: Vec<InstalledSkill>,
+    pub task_type: TaskType,
+    pub coding: Option<CodingTicketConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1882,14 +2268,43 @@ pub async fn generate_ticket_draft(
     let token = resolve_token(&store, &cfg);
 
     let instructions = "You are a senior software engineer and product owner writing a Kanban task ticket for an autonomous coding agent. \
-        Given the ticket Objective (plus optional workspace context, conventions, and rough notes), write:\n\
+        Given the ticket Task Type and Objective (plus optional repository, programming language, workspace context, conventions, and rough notes), write:\n\
         1. `description`: a concise, actionable task description explaining scope, implementation approach, and edge cases.\n\
-        2. `acceptance_criteria`: a concrete, verifiable Markdown bullet checklist (`- ...`) that an independent reviewer can check objectively (files, behavior, tests/commands).\n\
+        2. `acceptance_criteria`: a concrete, verifiable Markdown bullet checklist (`- ...`) that an independent reviewer can check objectively (files, behavior, and for Coding tickets, unit/integration tests and full test-suite passing).\n\
         Respond with ONLY a valid JSON object: {\"description\": \"...\", \"acceptance_criteria\": \"...\"}. \
         Do not wrap the response in extra prose outside the JSON object.";
 
+    let task_type_block = match (req.task_type, req.coding.as_ref()) {
+        (TaskType::Coding, Some(c)) => {
+            let repo = c
+                .repo_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("(local workspace)");
+            let lang = c
+                .effective_language()
+                .map(|l| l.label())
+                .unwrap_or("Auto-detect");
+            let test_cmd = resolve_coding_test_command(&req.workspace_dir, c)
+                .unwrap_or_else(|| "all project tests".to_string());
+            format!(
+                "Task Type: Coding\nGitHub Repository: {repo}\nProgramming Language: {lang}\nEvaluation Policy: {}",
+                if c.run_all_tests {
+                    format!("Must run and pass all tests (`{test_cmd}`)")
+                } else {
+                    "Standard review".to_string()
+                }
+            )
+        }
+        (TaskType::Coding, None) => {
+            "Task Type: Coding\nEvaluation Policy: Must run and pass all tests".to_string()
+        }
+        (TaskType::General, _) => "Task Type: General".to_string(),
+    };
+
     let prompt = format!(
-        "Objective:\n{obj}\n\n\
+        "{task_type_block}\n\n\
+         Objective:\n{obj}\n\n\
          Workspace Path: {ws}\n\
          Workspace Top-Level Entries:\n{listing}\n\n\
          Installed Agent Skills (align the description and acceptance criteria with these skills):\n{skills}\n\n\
@@ -1897,6 +2312,7 @@ pub async fn generate_ticket_draft(
          Existing Draft Description (refine if provided):\n{desc}\n\n\
          Existing Draft Acceptance Criteria (refine if provided):\n{ac}\n\n\
          Return ONLY JSON: {{\"description\": string, \"acceptance_criteria\": string}}",
+        task_type_block = task_type_block,
         obj = objective,
         ws = req.workspace_dir.display(),
         listing = workspace_listing,

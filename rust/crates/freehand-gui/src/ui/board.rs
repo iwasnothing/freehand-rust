@@ -1,8 +1,15 @@
 use crate::agent::TicketDraftRequest;
+use crate::coding::{
+    clone_repository_to_local, detect_workspace_language, list_github_repos, normalize_repo_url,
+    CodingTicketConfig, GitHubRepoSummary, ProgrammingLanguage, TaskType,
+};
 use crate::memory::{ExplorerScopeFilter, ExplorerTypeFilter};
 use crate::model::{now_ms, BoardSnapshot, BoardStore, Column, NewTicketInput, Ticket};
 use crate::scrum_master::ScrumMasterHandle;
-use crate::skills::{discover_workspace_skills, load_skills_from_path, InstalledSkill};
+use crate::skills::{
+    default_coding_skill_for_language, discover_workspace_skills, is_language_best_practice_preset,
+    load_skills_from_path, InstalledSkill,
+};
 use crate::ui::config_modal::{render_config_modal, ConfigModalState};
 use crate::ui::detail_panel::{
     render_detail_panel, DetailPanelState, DetailTab, TicketMemoryScope, TraceFilter,
@@ -183,6 +190,227 @@ impl KanbanApp {
         self.refresh(cx);
     }
 
+    fn sync_coding_language_skill(modal: &mut CreateTicketModalState) {
+        let effective = modal.effective_language();
+        // Remove previous auto-managed language best-practice preset(s)
+        modal
+            .skills
+            .retain(|s| !is_language_best_practice_preset(&s.id));
+        if let Some(pid) = modal.preview_skill_id.as_deref() {
+            if !modal.skills.iter().any(|s| s.id == pid) {
+                modal.preview_skill_id = None;
+            }
+        }
+        if modal.task_type == TaskType::Coding {
+            if let Some(lang) = effective {
+                if let Some(bp) = default_coding_skill_for_language(lang) {
+                    modal.skill_notice = Some(format!(
+                        "Auto-loaded {} preset for {}.",
+                        bp.name,
+                        lang.label()
+                    ));
+                    modal.skills.insert(0, bp);
+                }
+            }
+        }
+    }
+
+    pub fn set_create_task_type(&mut self, task_type: TaskType, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            if modal.task_type == task_type {
+                return;
+            }
+            modal.task_type = task_type;
+            modal.skill_category = SkillCategoryFilter::All;
+            modal.error = None;
+            if task_type == TaskType::General {
+                modal.gh_picker_open = false;
+                modal.clone_error = None;
+                modal
+                    .skills
+                    .retain(|s| !is_language_best_practice_preset(&s.id));
+                modal.skill_notice = None;
+            } else {
+                let ws_raw = modal.workspace.read(cx).text();
+                let ws_path = PathBuf::from(ws_raw.trim());
+                if ws_path.is_dir() {
+                    modal.detected_language = detect_workspace_language(&ws_path);
+                }
+                Self::sync_coding_language_skill(modal);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_create_coding_language(
+        &mut self,
+        lang: ProgrammingLanguage,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.language = lang;
+            if lang == ProgrammingLanguage::Auto {
+                let ws_raw = modal.workspace.read(cx).text();
+                let ws_path = PathBuf::from(ws_raw.trim());
+                if ws_path.is_dir() {
+                    modal.detected_language = detect_workspace_language(&ws_path);
+                }
+            }
+            Self::sync_coding_language_skill(modal);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_create_run_all_tests(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.run_all_tests = !modal.run_all_tests;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_github_repo_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        modal.gh_picker_open = !modal.gh_picker_open;
+        if modal.gh_picker_open && modal.gh_repos.is_empty() && !modal.gh_loading {
+            modal.gh_loading = true;
+            modal.gh_error = None;
+            cx.notify();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { list_github_repos(20) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    let Some(modal) = app.create_modal.as_mut() else {
+                        return;
+                    };
+                    modal.gh_loading = false;
+                    match res {
+                        Ok(repos) => {
+                            modal.gh_repos = repos;
+                            modal.gh_error = None;
+                        }
+                        Err(err) => {
+                            modal.gh_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn select_github_repo(&mut self, repo: GitHubRepoSummary, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        let url = repo.url.clone();
+        modal
+            .repo_url
+            .update(cx, |input, cx| input.set_text(url, cx));
+        modal.gh_picker_open = false;
+        modal.repo_cloned = false;
+        modal.clone_error = None;
+        modal.clone_notice = Some(format!(
+            "Selected {} — click Clone Now to clone locally, or create the ticket to auto-clone on start.",
+            repo.name_with_owner
+        ));
+        if let Some(lang_str) = repo.primary_language.as_deref() {
+            if let Some(parsed) = ProgrammingLanguage::from_github_language(lang_str) {
+                modal.language = parsed;
+                Self::sync_coding_language_skill(modal);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clone_create_github_repo(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        if modal.cloning {
+            return;
+        }
+        let repo_url = modal.repo_url.read(cx).text();
+        let repo_trimmed = repo_url.trim().to_string();
+        if let Err(err) = normalize_repo_url(&repo_trimmed) {
+            modal.clone_error = Some(err);
+            modal.clone_notice = None;
+            cx.notify();
+            return;
+        }
+        let branch_raw = modal.repo_branch.read(cx).text();
+        let branch = if branch_raw.trim().is_empty() {
+            None
+        } else {
+            Some(branch_raw.trim().to_string())
+        };
+        let ws_raw = modal.workspace.read(cx).text();
+        let base_ws = PathBuf::from(ws_raw.trim());
+        if base_ws.as_os_str().is_empty() {
+            modal.clone_error = Some("Enter a base Local Workspace Folder first.".into());
+            cx.notify();
+            return;
+        }
+
+        modal.cloning = true;
+        modal.clone_error = None;
+        modal.clone_notice = Some(format!("Cloning {repo_trimmed}…"));
+        modal.clone_seq = modal.clone_seq.wrapping_add(1);
+        let seq = modal.clone_seq;
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    clone_repository_to_local(&repo_trimmed, branch.as_deref(), &base_ws)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(modal) = app.create_modal.as_mut() else {
+                    return;
+                };
+                if modal.clone_seq != seq {
+                    return;
+                }
+                modal.cloning = false;
+                match outcome {
+                    Ok(res) => {
+                        let local_str = res.local_path.to_string_lossy().to_string();
+                        modal
+                            .workspace
+                            .update(cx, |input, cx| input.set_text(local_str, cx));
+                        modal.repo_cloned = true;
+                        modal.clone_error = None;
+                        modal.available_workspace_skills =
+                            discover_workspace_skills(&res.local_path);
+                        modal.detected_language = res.detected_language;
+                        if modal.language == ProgrammingLanguage::Auto {
+                            Self::sync_coding_language_skill(modal);
+                        }
+                        let lang_suffix = res
+                            .detected_language
+                            .map(|l| format!(" • Detected: {}", l.label()))
+                            .unwrap_or_default();
+                        modal.clone_notice = Some(format!("✓ {}{}", res.summary, lang_suffix));
+                    }
+                    Err(err) => {
+                        modal.clone_notice = None;
+                        modal.clone_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn set_create_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if let Some(modal) = self.create_modal.as_mut() {
             let s = path.to_string_lossy().to_string();
@@ -190,6 +418,10 @@ impl KanbanApp {
                 .workspace
                 .update(cx, |input, cx| input.set_text(s, cx));
             modal.available_workspace_skills = discover_workspace_skills(&path);
+            modal.detected_language = detect_workspace_language(&path);
+            if modal.task_type == TaskType::Coding && modal.language == ProgrammingLanguage::Auto {
+                Self::sync_coding_language_skill(modal);
+            }
         }
         cx.notify();
     }
@@ -296,9 +528,64 @@ impl KanbanApp {
         cx.notify();
     }
 
+    fn build_coding_config_from_modal(
+        modal: &CreateTicketModalState,
+        cx: &Context<Self>,
+    ) -> Result<Option<CodingTicketConfig>, String> {
+        if modal.task_type != TaskType::Coding {
+            return Ok(None);
+        }
+        let repo_raw = modal.repo_url.read(cx).text();
+        let repo_url = if repo_raw.trim().is_empty() {
+            None
+        } else {
+            normalize_repo_url(repo_raw.trim())?;
+            Some(repo_raw.trim().to_string())
+        };
+        let branch_raw = modal.repo_branch.read(cx).text();
+        let branch = if branch_raw.trim().is_empty() {
+            None
+        } else {
+            Some(branch_raw.trim().to_string())
+        };
+        let test_raw = modal.test_command.read(cx).text();
+        let test_command = if test_raw.trim().is_empty() {
+            None
+        } else {
+            Some(test_raw.trim().to_string())
+        };
+        Ok(Some(CodingTicketConfig {
+            repo_url,
+            branch,
+            language: modal.language,
+            detected_language: modal.detected_language,
+            run_all_tests: modal.run_all_tests,
+            test_command,
+            repo_cloned: modal.repo_cloned,
+        }))
+    }
+
     pub fn submit_create_ticket(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.create_modal.as_mut() else {
+        let Some(modal) = self.create_modal.as_ref() else {
             return;
+        };
+        if modal.cloning {
+            if let Some(m) = self.create_modal.as_mut() {
+                m.error = Some("Wait for repository clone to finish before creating ticket.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let task_type = modal.task_type;
+        let coding = match Self::build_coding_config_from_modal(modal, cx) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(m) = self.create_modal.as_mut() {
+                    m.error = Some(err);
+                }
+                cx.notify();
+                return;
+            }
         };
         let objective = modal.objective.read(cx).text();
         let description = modal.description.read(cx).text();
@@ -307,30 +594,51 @@ impl KanbanApp {
         let workspace_dir = PathBuf::from(ws_raw.trim());
         let skills = modal.skills.clone();
 
-        if !workspace_dir.exists() {
-            modal.error = Some(format!(
-                "Workspace directory does not exist: {}",
-                workspace_dir.display()
-            ));
-            cx.notify();
-            return;
-        }
-        if !workspace_dir.is_dir() {
-            modal.error = Some(format!(
-                "Workspace path is not a directory: {}",
-                workspace_dir.display()
-            ));
+        let will_auto_clone = coding
+            .as_ref()
+            .is_some_and(|c| c.repo_url.is_some() && !c.repo_cloned);
+
+        if !will_auto_clone {
+            if !workspace_dir.exists() {
+                if let Some(m) = self.create_modal.as_mut() {
+                    m.error = Some(format!(
+                        "Workspace directory does not exist: {}",
+                        workspace_dir.display()
+                    ));
+                }
+                cx.notify();
+                return;
+            }
+            if !workspace_dir.is_dir() {
+                if let Some(m) = self.create_modal.as_mut() {
+                    m.error = Some(format!(
+                        "Workspace path is not a directory: {}",
+                        workspace_dir.display()
+                    ));
+                }
+                cx.notify();
+                return;
+            }
+        } else if workspace_dir.exists() && !workspace_dir.is_dir() {
+            if let Some(m) = self.create_modal.as_mut() {
+                m.error = Some(format!(
+                    "Workspace path is not a directory: {}",
+                    workspace_dir.display()
+                ));
+            }
             cx.notify();
             return;
         }
 
-        match self.store.create_ticket_with_skills(
+        match self.store.create_ticket_with_options(
             NewTicketInput {
                 objective,
                 description,
                 acceptance_criteria,
                 workspace_dir,
             },
+            task_type,
+            coding,
             skills,
         ) {
             Ok(_) => {
@@ -339,14 +647,16 @@ impl KanbanApp {
                 self.refresh(cx);
             }
             Err(err) => {
-                modal.error = Some(err.to_string());
+                if let Some(m) = self.create_modal.as_mut() {
+                    m.error = Some(err.to_string());
+                }
                 cx.notify();
             }
         }
     }
 
     pub fn generate_ticket_fields_with_ai(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.create_modal.as_mut() else {
+        let Some(modal) = self.create_modal.as_ref() else {
             return;
         };
         if modal.generating {
@@ -354,7 +664,9 @@ impl KanbanApp {
         }
         let objective = modal.objective.read(cx).text();
         if objective.trim().is_empty() {
-            modal.error = Some("Enter an Objective first to generate with AI.".into());
+            if let Some(m) = self.create_modal.as_mut() {
+                m.error = Some("Enter an Objective first to generate with AI.".into());
+            }
             cx.notify();
             return;
         }
@@ -363,11 +675,16 @@ impl KanbanApp {
         let ws_raw = modal.workspace.read(cx).text();
         let workspace_dir = PathBuf::from(ws_raw.trim());
         let skills = modal.skills.clone();
+        let task_type = modal.task_type;
+        let coding = Self::build_coding_config_from_modal(modal, cx).ok().flatten();
 
-        modal.generating = true;
-        modal.error = None;
-        modal.generation_seq = modal.generation_seq.wrapping_add(1);
-        let seq = modal.generation_seq;
+        let seq = {
+            let m = self.create_modal.as_mut().unwrap();
+            m.generating = true;
+            m.error = None;
+            m.generation_seq = m.generation_seq.wrapping_add(1);
+            m.generation_seq
+        };
         cx.notify();
 
         let rx = self.scrum.generate_ticket_draft(TicketDraftRequest {
@@ -376,6 +693,8 @@ impl KanbanApp {
             existing_description,
             existing_acceptance_criteria,
             skills,
+            task_type,
+            coding,
         });
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -870,6 +1189,14 @@ impl KanbanApp {
             let elapsed_s = now_ms().saturating_sub(hb) / 1_000;
             format!("active • {elapsed_s}s ago")
         });
+        let coding_badge = ticket.coding_config().map(|c| match c.effective_language() {
+            Some(lang) => format!("💻 {}", lang.short_label()),
+            None => "💻 Coding".to_string(),
+        });
+        let repo_slug = ticket
+            .coding_config()
+            .and_then(|c| c.repo_display_label())
+            .map(|s| truncate_label(&s, 28));
 
         div()
             .id(gpui::SharedString::from(format!("card-{tid}")))
@@ -890,18 +1217,40 @@ impl KanbanApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_detail_panel(tid_click.clone(), window, cx);
             }))
-            // Top row: ID + live indicator
+            // Top row: ID + Coding badge + live indicator
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_1()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(accent)
-                            .child(ticket.id.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(accent)
+                                    .child(ticket.id.clone()),
+                            )
+                            .when_some(coding_badge, |row, badge| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(0x10b98122))
+                                        .border_1()
+                                        .border_color(rgba(0x10b98155))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(0x6ee7b7))
+                                        .child(badge),
+                                )
+                            }),
                     )
                     .when_some(heartbeat_label, |this, lbl| {
                         this.child(
@@ -924,38 +1273,72 @@ impl KanbanApp {
                     .text_color(rgb(0xf8fafc))
                     .child(truncate_label(&ticket.objective, 96)),
             )
-            // Latest Review Result pill if present
-            .when_some(ticket.latest_review_result.as_ref(), |this, review| {
-                let (bg, fg, label) = if review.passed {
-                    (
-                        rgba(0x10b98122),
-                        rgb(0x6ee7b7),
-                        format!("✓ Review Pass • i{}", review.iteration),
-                    )
-                } else {
-                    (
-                        rgba(0xef444422),
-                        rgb(0xfca5a5),
-                        format!("✗ Review Fail • i{}", review.iteration),
-                    )
-                };
+            // GitHub repo chip for Coding tickets
+            .when_some(repo_slug, |this, slug| {
                 this.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(bg)
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(fg)
-                                .child(label),
-                        ),
+                        .text_xs()
+                        .text_color(rgb(0x7dd3fc))
+                        .child(format!("🐙 {slug}")),
                 )
             })
+            // Evaluation status pills (Automated Test Suite + Independent Review)
+            .when(
+                ticket.latest_test_evaluation.is_some() || ticket.latest_review_result.is_some(),
+                |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .when_some(ticket.latest_test_evaluation.as_ref(), |row, eval| {
+                                let (bg, fg, label) = if eval.passed {
+                                    (rgba(0x10b98122), rgb(0x6ee7b7), "🧪 Tests Pass")
+                                } else {
+                                    (rgba(0xef444422), rgb(0xfca5a5), "🧪 Tests Fail")
+                                };
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(bg)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(label),
+                                )
+                            })
+                            .when_some(ticket.latest_review_result.as_ref(), |row, review| {
+                                let (bg, fg, label) = if review.passed {
+                                    (
+                                        rgba(0x10b98122),
+                                        rgb(0x6ee7b7),
+                                        format!("✓ Review Pass • i{}", review.iteration),
+                                    )
+                                } else {
+                                    (
+                                        rgba(0xef444422),
+                                        rgb(0xfca5a5),
+                                        format!("✗ Review Fail • i{}", review.iteration),
+                                    )
+                                };
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(bg)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(label),
+                                )
+                            }),
+                    )
+                },
+            )
             // Blocked reason if present
             .when_some(ticket.blocked_reason.clone(), |this, reason| {
                 let preview = crate::ui::markdown::summarize_one_line(&reason, 80);

@@ -1,3 +1,4 @@
+use crate::coding::{ProgrammingLanguage, TaskType};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -202,6 +203,293 @@ pub fn preset_skills() -> Vec<InstalledSkill> {
     ]
 }
 
+fn make_preset(
+    slug: &str,
+    name: &str,
+    description: &str,
+    category: &str,
+    content: &str,
+) -> InstalledSkill {
+    InstalledSkill {
+        id: format!("preset:{slug}"),
+        name: name.to_string(),
+        description: description.to_string(),
+        category: category.to_string(),
+        source: SkillSource::Preset {
+            id: slug.to_string(),
+        },
+        content: content.to_string(),
+        resource_files: Vec::new(),
+    }
+}
+
+/// Returns `true` if `skill_id` is a language-specific primary best-practice preset skill
+/// (auto-managed when switching programming language in a Coding ticket).
+pub fn is_language_best_practice_preset(skill_id: &str) -> bool {
+    skill_id.starts_with("preset:coding-") && skill_id.ends_with("-best-practices")
+}
+
+/// Returns the primary Best Coding Practices preset skill for a specific programming language.
+pub fn default_coding_skill_for_language(language: ProgrammingLanguage) -> Option<InstalledSkill> {
+    match language {
+        ProgrammingLanguage::Auto => None,
+        ProgrammingLanguage::Rust => Some(make_preset(
+            "coding-rust-best-practices",
+            "Rust Best Practices",
+            "Idiomatic ownership, explicit Result/thiserror error handling, zero warnings, clippy/fmt hygiene, and full cargo test coverage.",
+            "Best Practice",
+            "\
+# Rust Best Coding Practices
+
+- **Ownership & Borrowing**: Prefer borrowing (`&T`, `&mut T`, `&str`, `&[T]`) over unnecessary `.clone()`; keep lifetimes simple and idiomatic.
+- **Error Handling**: Use `Result<T, E>` with `thiserror` or domain enums; avoid `.unwrap()` / `.expect()` in production paths (handle or propagate errors cleanly).
+- **API & Persistence Safety**: Preserve existing docstrings/comments, derive standard traits (`Debug`, `Clone`, `PartialEq`, `Eq`), and use `#[serde(default)]` when adding fields to persisted structs.
+- **Code Quality**: Keep functions cohesive, eliminate compiler warnings (`cargo check --tests`), and verify formatting/lints (`cargo clippy` where available).
+- **Testing**: Write isolated, deterministic unit and integration tests using `tempfile` and run the full `cargo test` suite before completing.",
+        )),
+        ProgrammingLanguage::TypeScript => Some(make_preset(
+            "coding-ts-best-practices",
+            "TypeScript / JS Best Practices",
+            "Strict typing without `any`, discriminated unions, explicit async error handling, clean module boundaries, and full test/typecheck verification.",
+            "Best Practice",
+            "\
+# TypeScript / JavaScript Best Coding Practices
+
+- **Strict Type Safety**: Avoid `any`; model state with discriminated unions, `readonly` properties, and narrow types at module boundaries.
+- **Async & Error Handling**: Always handle rejected promises, validate external/parsed payloads, and avoid swallowing errors silently.
+- **Modularity**: Keep pure domain logic separated from UI/I/O side effects so functions remain small, readable, and easy to unit test.
+- **Verification**: Run typechecking (`tsc --noEmit`), linter if configured, and the full test suite (`npm test` / `pnpm test` / `yarn test`) with zero failing or skipped tests.",
+        )),
+        ProgrammingLanguage::Python => Some(make_preset(
+            "coding-python-best-practices",
+            "Python Best Practices",
+            "PEP 8 style, full type annotations, pathlib/context-manager safety, explicit exceptions, and deterministic pytest verification.",
+            "Best Practice",
+            "\
+# Python Best Coding Practices
+
+- **Type Hints & Clarity**: Annotate public functions, parameters, and return types; follow PEP 8 naming and clean modular structure.
+- **Resource & I/O Safety**: Use `pathlib.Path`, `with` context managers, and explicit UTF-8 encoding for all file I/O.
+- **Error Handling**: Raise and catch specific exception types (never bare `except:`); validate edge cases (empty inputs, `None`, malformed records).
+- **Verification**: Write isolated `pytest` / `unittest` tests using `tmp_path` fixtures and run the full test suite before completing.",
+        )),
+        ProgrammingLanguage::Go => Some(make_preset(
+            "coding-go-best-practices",
+            "Go Best Practices",
+            "Idiomatic error wrapping (%w), context propagation, small interfaces, race-free concurrency, go vet, and table-driven tests.",
+            "Best Practice",
+            "\
+# Go Best Coding Practices
+
+- **Explicit Error Handling**: Always check and wrap returned errors with context (`fmt.Errorf(\"...: %w\", err)`); never silently ignore errors.
+- **Interfaces & Packages**: Keep interfaces small and consumer-defined; avoid circular package dependencies and global mutable state.
+- **Concurrency & Context**: Propagate `context.Context` for cancellation/timeouts and prevent goroutine leaks or data races.
+- **Verification**: Format with `gofmt`, run `go vet ./...`, and pass the full `go test ./...` (and `-race` when supported) suite with table-driven tests.",
+        )),
+        ProgrammingLanguage::Java => Some(make_preset(
+            "coding-java-best-practices",
+            "Java / Kotlin Best Practices",
+            "Immutability, null safety, clean SOLID boundaries, structured exceptions, and JUnit test suite verification.",
+            "Best Practice",
+            "\
+# Java / Kotlin Best Coding Practices
+
+- **Immutability & Null Safety**: Prefer `final` / `val`, `record` / `data class`, and `Optional` or nullable types instead of unchecked nulls.
+- **Clean Architecture**: Keep classes cohesive with clear constructor injection and well-defined domain exceptions.
+- **Resource Management**: Always use `try-with-resources` / `.use {}` for streams, files, and database connections.
+- **Verification**: Write JUnit 5 unit and integration tests covering happy paths and edge cases, and pass the full `./gradlew test` or `mvn test` suite.",
+        )),
+        ProgrammingLanguage::Cpp => Some(make_preset(
+            "coding-cpp-best-practices",
+            "Modern C / C++ Best Practices",
+            "RAII ownership, smart pointers, const-correctness, bounds safety, warning-free builds, and CTest/GTest verification.",
+            "Best Practice",
+            "\
+# Modern C / C++ Best Coding Practices
+
+- **RAII & Memory Safety**: Manage resources with RAII (`std::unique_ptr`, `std::vector`, `std::string`); avoid raw owning `new`/`delete` and buffer overflows.
+- **Correctness**: Mark methods and references `const` wherever possible, check bounds/sizes, and eliminate undefined behavior and compiler warnings (`-Wall -Wextra`).
+- **Build & Test Hygiene**: Keep CMake/build targets clean and self-contained, add targeted unit tests, and run the full CTest/test suite.",
+        )),
+        ProgrammingLanguage::CSharp => Some(make_preset(
+            "coding-csharp-best-practices",
+            "C# / .NET Best Practices",
+            "Nullable reference safety, async/await with CancellationToken, clean DI, LINQ clarity, and dotnet test verification.",
+            "Best Practice",
+            "\
+# C# / .NET Best Coding Practices
+
+- **Nullability & Types**: Respect nullable reference types, use `record` types for immutable models, and validate inputs explicitly.
+- **Async Hygiene**: Use `async`/`await` end-to-end (avoid `.Result` / `.Wait()` deadlocks) and pass `CancellationToken` through I/O operations.
+- **Testing & Build**: Keep builds warning-free, write xUnit/NUnit/MSTest tests for new logic and edge cases, and verify `dotnet test` passes completely.",
+        )),
+    }
+}
+
+fn language_testing_skill(language: ProgrammingLanguage) -> Option<InstalledSkill> {
+    match language {
+        ProgrammingLanguage::Auto => None,
+        ProgrammingLanguage::Rust => Some(make_preset(
+            "coding-rust-testing",
+            "Rust Testing & Verification",
+            "Unit & integration tests with tempfile isolation, error-path assertions, and full `cargo test` verification.",
+            "Testing",
+            "\
+# Rust Testing & Verification
+
+- Add focused `#[test]` unit tests near new logic and integration tests under `tests/` for end-to-end flows.
+- Use `tempfile::tempdir()` for filesystem isolation so tests never leak state or depend on host directories.
+- Test both happy paths and failure modes (invalid input, persistence reopen, boundary values).
+- Run `cargo test` across all affected crates and ensure zero warnings and zero ignored/failing tests.",
+        )),
+        ProgrammingLanguage::TypeScript => Some(make_preset(
+            "coding-ts-testing",
+            "TypeScript Testing & Verification",
+            "Deterministic Vitest/Jest unit & integration tests, mocked network boundaries, and zero skipped specs.",
+            "Testing",
+            "\
+# TypeScript / JavaScript Testing & Verification
+
+- Cover every acceptance criterion with deterministic unit/integration tests (Vitest, Jest, or Node test runner).
+- Mock external HTTP/clock dependencies cleanly and avoid flaky timeouts or `.skip`/`.only` left in test files.
+- Verify typecheck and the entire test suite exit with status 0.",
+        )),
+        ProgrammingLanguage::Python => Some(make_preset(
+            "coding-python-testing",
+            "Python Testing (pytest)",
+            "Parametrized pytest cases, tmp_path fixtures, CLI exit code assertions, and edge-case coverage.",
+            "Testing",
+            "\
+# Python Testing (pytest)
+
+- Use `@pytest.mark.parametrize` for boundary cases and `tmp_path` / `monkeypatch` for clean test isolation.
+- Assert both return values/outputs and expected error types or non-zero CLI exit codes.
+- Run the entire test suite (`pytest` or `python3 -m unittest discover`) and ensure all tests pass.",
+        )),
+        ProgrammingLanguage::Go => Some(make_preset(
+            "coding-go-testing",
+            "Go Testing & Race Detection",
+            "Table-driven tests, t.TempDir() isolation, subtests, and `go test -race ./...` verification.",
+            "Testing",
+            "\
+# Go Testing & Race Detection
+
+- Structure unit tests as table-driven subtests (`t.Run`) covering normal, boundary, and error cases.
+- Use `t.TempDir()` for temporary files and `t.Helper()` for assertion helpers.
+- Run `go test ./...` (and `go test -race ./...` for concurrent code) and confirm every package passes.",
+        )),
+        ProgrammingLanguage::Java => Some(make_preset(
+            "coding-java-testing",
+            "JVM Testing (JUnit)",
+            "JUnit 5 parameterized tests, isolated fixtures, and full Gradle/Maven test execution.",
+            "Testing",
+            "\
+# JVM Testing (JUnit)
+
+- Write JUnit 5 tests with `@ParameterizedTest` and `@TempDir` for deterministic isolation.
+- Cover exception paths and contract invariants in addition to happy-path behavior.
+- Run the full test suite (`./gradlew test` or `mvn test`) before finishing.",
+        )),
+        ProgrammingLanguage::Cpp => Some(make_preset(
+            "coding-cpp-testing",
+            "C / C++ Testing (CTest / GTest)",
+            "Isolated CTest/GoogleTest assertions, edge-case coverage, and clean rebuild verification.",
+            "Testing",
+            "\
+# C / C++ Testing (CTest / GTest)
+
+- Add deterministic unit tests for each new function or class and register them in CTest / test targets.
+- Check boundary sizes, null/empty inputs, and error return values.
+- Rebuild cleanly and pass `ctest --output-on-failure`.",
+        )),
+        ProgrammingLanguage::CSharp => Some(make_preset(
+            "coding-csharp-testing",
+            ".NET Testing (xUnit / NUnit)",
+            "Theory/Fact test coverage, async exception tests, and full `dotnet test` execution.",
+            "Testing",
+            "\
+# .NET Testing (xUnit / NUnit)
+
+- Add focused `[Fact]` / `[Theory]` tests covering normal behavior, null/invalid inputs, and async paths.
+- Use isolated temporary paths and in-memory doubles rather than external services.
+- Run `dotnet test` and confirm 100% pass rate.",
+        )),
+    }
+}
+
+/// Curated preset skill library for **Coding** tickets, tailored to the ticket's programming
+/// language (language best practices + testing first, followed by universal coding quality skills).
+pub fn coding_best_practice_presets(language: Option<ProgrammingLanguage>) -> Vec<InstalledSkill> {
+    let mut skills = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |s: InstalledSkill| {
+        if seen.insert(s.id.clone()) {
+            skills.push(s);
+        }
+    };
+
+    let specific = language.filter(|l| *l != ProgrammingLanguage::Auto);
+    if let Some(lang) = specific {
+        if let Some(bp) = default_coding_skill_for_language(lang) {
+            push_unique(bp);
+        }
+        if let Some(ts) = language_testing_skill(lang) {
+            push_unique(ts);
+        }
+        // Include relevant framework preset when matching the language
+        for base in preset_skills() {
+            let include = match lang {
+                ProgrammingLanguage::Rust => base.id == "preset:rust-gpui-ui",
+                ProgrammingLanguage::TypeScript => base.id == "preset:frontend-web-ui",
+                _ => false,
+            };
+            if include {
+                push_unique(base);
+            }
+        }
+    } else {
+        // Auto-detect with no detected language yet: showcase best practices for every language
+        for lang in [
+            ProgrammingLanguage::Rust,
+            ProgrammingLanguage::TypeScript,
+            ProgrammingLanguage::Python,
+            ProgrammingLanguage::Go,
+            ProgrammingLanguage::Java,
+            ProgrammingLanguage::Cpp,
+            ProgrammingLanguage::CSharp,
+        ] {
+            if let Some(bp) = default_coding_skill_for_language(lang) {
+                push_unique(bp);
+            }
+        }
+    }
+
+    // Always include cross-language coding quality & workflow presets
+    for base in preset_skills() {
+        if matches!(
+            base.id.as_str(),
+            "preset:tdd-test-hardening"
+                | "preset:code-review-refactor"
+                | "preset:root-cause-debugging"
+        ) {
+            push_unique(base);
+        }
+    }
+
+    skills
+}
+
+/// Returns the preset skill library appropriate for the chosen `TaskType` and programming language.
+pub fn preset_skills_for_task(
+    task_type: TaskType,
+    language: Option<ProgrammingLanguage>,
+) -> Vec<InstalledSkill> {
+    match task_type {
+        TaskType::Coding => coding_best_practice_presets(language),
+        TaskType::General => preset_skills(),
+    }
+}
+
 /// Discovers skills inside standard workspace skill directories:
 /// `<ws>/skills`, `<ws>/.agents/skills`, and `<ws>/.freehand/skills`.
 pub fn discover_workspace_skills(workspace_dir: &Path) -> Vec<InstalledSkill> {
@@ -233,7 +521,7 @@ pub fn discover_workspace_skills(workspace_dir: &Path) -> Vec<InstalledSkill> {
             }
         }
     }
-    found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    found.sort_by_key(|a| a.name.to_lowercase());
     found
 }
 
@@ -622,5 +910,26 @@ mod tests {
         let from_parent = load_skills_from_path(&ws.join(".agents/skills")).unwrap();
         assert_eq!(from_parent.len(), 1);
         assert_eq!(from_parent[0].name, "alpha-skill");
+    }
+
+    #[test]
+    fn coding_preset_library_matches_programming_language() {
+        let rust_presets = preset_skills_for_task(TaskType::Coding, Some(ProgrammingLanguage::Rust));
+        assert_eq!(rust_presets[0].id, "preset:coding-rust-best-practices");
+        assert!(is_language_best_practice_preset(&rust_presets[0].id));
+        assert!(rust_presets.iter().any(|s| s.id == "preset:coding-rust-testing"));
+        assert!(rust_presets.iter().any(|s| s.id == "preset:tdd-test-hardening"));
+
+        let py_presets = preset_skills_for_task(TaskType::Coding, Some(ProgrammingLanguage::Python));
+        assert_eq!(py_presets[0].id, "preset:coding-python-best-practices");
+        assert!(py_presets.iter().any(|s| s.id == "preset:coding-python-testing"));
+
+        let auto_presets = preset_skills_for_task(TaskType::Coding, None);
+        assert!(auto_presets.iter().any(|s| s.id == "preset:coding-go-best-practices"));
+        assert!(auto_presets.iter().any(|s| s.id == "preset:coding-ts-best-practices"));
+        assert!(auto_presets.iter().any(|s| s.id == "preset:coding-csharp-best-practices"));
+
+        let general_presets = preset_skills_for_task(TaskType::General, Some(ProgrammingLanguage::Rust));
+        assert_eq!(general_presets, preset_skills());
     }
 }
