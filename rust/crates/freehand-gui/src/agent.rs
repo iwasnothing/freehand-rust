@@ -5,7 +5,7 @@ use crate::coding::{
 use crate::memory::{workspace_group, GLOBAL_GROUP};
 use crate::model::{
     now_ms, ArtifactChange, ArtifactKind, BoardStore, ChatRole, Column, KanbanConfig, ReviewResult,
-    RunOutcome, Ticket, TraceKind,
+    RunOutcome, RunStage, Ticket, TraceKind,
 };
 use crate::skills::{
     default_coding_skill_for_language, is_language_best_practice_preset, InstalledSkill,
@@ -613,6 +613,172 @@ fn diff_workspace_snapshots(
     changes
 }
 
+fn is_git_worktree(root: &std::path::Path) -> bool {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(root)
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false)
+}
+
+fn capture_git_head(root: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(sha)
+    }
+}
+
+fn filter_gitignored_changes(
+    root: &std::path::Path,
+    changes: Vec<ArtifactChange>,
+) -> Vec<ArtifactChange> {
+    if changes.is_empty() {
+        return changes;
+    }
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new("git")
+        .args(["check-ignore", "--stdin", "-z"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return changes;
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        for c in &changes {
+            let _ = stdin.write_all(c.path.as_bytes());
+            let _ = stdin.write_all(&[0]);
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return changes;
+    };
+    let ignored: std::collections::HashSet<String> = output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect();
+    if ignored.is_empty() {
+        return changes;
+    }
+    changes
+        .into_iter()
+        .filter(|c| !ignored.contains(&c.path))
+        .collect()
+}
+
+/// Reconciles `Files Changed` with Git when inside a repository: combines committed changes
+/// since `before_head` (`git diff --name-status`) plus uncommitted working-tree changes
+/// (`git status --porcelain`), excluding `.gitignore`d / generated files such as `Cargo.lock`.
+/// Falls back to filesystem snapshot diffing for non-git workspaces.
+pub fn collect_workspace_artifacts(
+    root: &std::path::Path,
+    before_head: Option<&str>,
+    before_snap: &BTreeMap<String, (u64, u128)>,
+    after_snap: &BTreeMap<String, (u64, u128)>,
+) -> Vec<ArtifactChange> {
+    if !is_git_worktree(root) {
+        return diff_workspace_snapshots(before_snap, after_snap);
+    }
+
+    let mut by_path: BTreeMap<String, ArtifactKind> = BTreeMap::new();
+    let mut git_ok = false;
+
+    // 1. Committed changes made during this run (before_head..HEAD)
+    if let (Some(prev), Some(curr)) = (before_head, capture_git_head(root)) {
+        if prev != curr {
+            if let Ok(out) = std::process::Command::new("git")
+                .args(["diff", "--name-status", "--no-renames", &format!("{prev}..{curr}")])
+                .current_dir(root)
+                .output()
+            {
+                if out.status.success() {
+                    git_ok = true;
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let mut parts = line.splitn(2, '\t');
+                        let Some(code) = parts.next() else { continue };
+                        let Some(path) = parts.next() else { continue };
+                        let path = path.trim().replace('\\', "/");
+                        if path.is_empty() {
+                            continue;
+                        }
+                        let kind = match code.chars().next() {
+                            Some('A') => ArtifactKind::Created,
+                            Some('D') => ArtifactKind::Deleted,
+                            _ => ArtifactKind::Modified,
+                        };
+                        by_path.insert(path, kind);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Uncommitted working-tree changes (natively respects .gitignore)
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(root)
+        .output()
+    {
+        if out.status.success() {
+            git_ok = true;
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let code = &line[..2];
+                let raw_path = line[3..].trim();
+                let path = raw_path
+                    .split(" -> ")
+                    .last()
+                    .unwrap_or(raw_path)
+                    .trim_matches('"')
+                    .replace('\\', "/");
+                if path.is_empty() {
+                    continue;
+                }
+                let kind = if code == "??" || code.contains('A') {
+                    ArtifactKind::Created
+                } else if code.contains('D') {
+                    ArtifactKind::Deleted
+                } else {
+                    ArtifactKind::Modified
+                };
+                by_path.insert(path, kind);
+            }
+        }
+    }
+
+    if git_ok {
+        let mut changes: Vec<ArtifactChange> = by_path
+            .into_iter()
+            .map(|(path, kind)| ArtifactChange { kind, path })
+            .collect();
+        changes.truncate(MAX_ARTIFACTS_RECORDED);
+        return changes;
+    }
+
+    let raw = diff_workspace_snapshots(before_snap, after_snap);
+    filter_gitignored_changes(root, raw)
+}
+
 /// Runs the Plan -> Execute -> Test Evaluation -> Self-Review loop for a ticket in `InProgress`.
 pub async fn run_execution_agent(
     store: BoardStore,
@@ -637,6 +803,7 @@ pub async fn run_execution_agent(
             && (!coding.repo_cloned || !initial_ticket.workspace_dir.join(".git").exists());
 
         if needs_clone {
+            let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Cloning);
             let repo_url = coding.repo_url.clone().unwrap_or_default();
             let branch = coding.branch.clone();
             let base_ws = initial_ticket.workspace_dir.clone();
@@ -822,6 +989,7 @@ pub async fn run_execution_agent(
         let _ = store.set_iteration(&ticket_id, &run_id, iter);
 
         // --- PHASE 1: PLAN ---
+        let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Planning);
         let plan_instructions = "You are a senior software engineering planning agent. \
             Produce a concise, concrete numbered execution plan to satisfy the objective and every acceptance criterion. \
             Strictly follow all Installed Agent Skills, recalled long-term memory lessons, and workspace conventions. \
@@ -923,10 +1091,15 @@ pub async fn run_execution_agent(
             .await;
 
         // --- PHASE 2: EXECUTE ---
+        let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Executing);
         let ws_for_before = initial_ticket.workspace_dir.clone();
-        let before_snap = tokio::task::spawn_blocking(move || snapshot_workspace_files(&ws_for_before))
-            .await
-            .unwrap_or_default();
+        let (before_head, before_snap) = tokio::task::spawn_blocking(move || {
+            let head = capture_git_head(&ws_for_before);
+            let snap = snapshot_workspace_files(&ws_for_before);
+            (head, snap)
+        })
+        .await
+        .unwrap_or_default();
 
         let transcript_path = log_dir.join(format!("iter_{iter}_transcript.json"));
         let exec_instructions = freehand_engine::load_prompt(
@@ -1080,7 +1253,12 @@ pub async fn run_execution_agent(
         let ws_for_after = initial_ticket.workspace_dir.clone();
         let artifacts = tokio::task::spawn_blocking(move || {
             let after_snap = snapshot_workspace_files(&ws_for_after);
-            diff_workspace_snapshots(&before_snap, &after_snap)
+            collect_workspace_artifacts(
+                &ws_for_after,
+                before_head.as_deref(),
+                &before_snap,
+                &after_snap,
+            )
         })
         .await
         .unwrap_or_default();
@@ -1102,7 +1280,7 @@ pub async fn run_execution_agent(
                     if !store.is_run_active(&ticket_id, &run_id) {
                         return;
                     }
-                    let _ = store.touch_heartbeat(&ticket_id, &run_id);
+                    let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Testing);
                     let test_log = log_dir.join(format!("iter_{iter}_tests.log"));
                     let eval = run_coding_tests_async(
                         initial_ticket.workspace_dir.clone(),
@@ -1141,6 +1319,7 @@ pub async fn run_execution_agent(
         if !store.is_run_active(&ticket_id, &run_id) {
             return;
         }
+        let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::SelfReviewing);
         let review_instructions = "You are a strict engineering self-reviewer. \
             Evaluate whether the work performed satisfies the objective, ALL acceptance criteria, any Installed Agent Skills, \
             and (for Coding tickets) that the full test suite passes completely. \
@@ -1357,7 +1536,7 @@ pub async fn run_review_agent(
                 if !store.is_run_active(&ticket_id, &run_id) {
                     return;
                 }
-                let _ = store.touch_heartbeat(&ticket_id, &run_id);
+                let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Testing);
                 let test_log = log_dir.join(format!("review_iter_{}_tests.log", ticket.current_iteration));
                 let eval = run_coding_tests_async(
                     ticket.workspace_dir.clone(),
@@ -1392,6 +1571,7 @@ pub async fn run_review_agent(
         }
     }
 
+    let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::AgentReviewing);
     let coding_block = format_coding_context_block(&ticket);
     let test_eval_block = format_test_evaluation_block(review_test_eval.as_ref());
 
@@ -2267,10 +2447,13 @@ pub async fn generate_ticket_draft(
     let cfg = store.config();
     let token = resolve_token(&store, &cfg);
 
-    let instructions = "You are a senior software engineer and product owner writing a Kanban task ticket for an autonomous coding agent. \
-        Given the ticket Task Type and Objective (plus optional repository, programming language, workspace context, conventions, and rough notes), write:\n\
-        1. `description`: a concise, actionable task description explaining scope, implementation approach, and edge cases.\n\
-        2. `acceptance_criteria`: a concrete, verifiable Markdown bullet checklist (`- ...`) that an independent reviewer can check objectively (files, behavior, and for Coding tickets, unit/integration tests and full test-suite passing).\n\
+    let instructions = "You are a concise software engineer drafting a Kanban task ticket for an autonomous coding agent. \
+        Stay STRICTLY scoped to the user's Objective:\n\
+        - Preserve exact function signatures, types, and requirements stated in the Objective — do NOT invent alternative API designs (e.g. changing `&str` to `Cow`), extra helper variants, README/documentation updates, or extra lint/formatting gates (`clippy`, `rustfmt`, `eslint`) unless explicitly requested by the user.\n\
+        - Treat Installed Agent Skills as quality guidance for execution, NOT permission to expand ticket scope.\n\
+        Write:\n\
+        1. `description`: a tight, actionable 3-6 line description covering only the requested behavior and core edge cases.\n\
+        2. `acceptance_criteria`: 3-5 concise, verifiable Markdown bullet items (`- ...`) directly matching the Objective (plus unit tests and passing the project test suite for Coding tickets).\n\
         Respond with ONLY a valid JSON object: {\"description\": \"...\", \"acceptance_criteria\": \"...\"}. \
         Do not wrap the response in extra prose outside the JSON object.";
 
@@ -2304,10 +2487,10 @@ pub async fn generate_ticket_draft(
 
     let prompt = format!(
         "{task_type_block}\n\n\
-         Objective:\n{obj}\n\n\
+         Objective (stay strictly within this scope — do not invent unrequested API changes, docs, or extra gates):\n{obj}\n\n\
          Workspace Path: {ws}\n\
          Workspace Top-Level Entries:\n{listing}\n\n\
-         Installed Agent Skills (align the description and acceptance criteria with these skills):\n{skills}\n\n\
+         Installed Agent Skills (reference for quality only — do not inflate scope):\n{skills}\n\n\
          Known Workspace / Global Conventions:\n{lessons}\n\n\
          Existing Draft Description (refine if provided):\n{desc}\n\n\
          Existing Draft Acceptance Criteria (refine if provided):\n{ac}\n\n\
@@ -2336,4 +2519,99 @@ pub async fn generate_ticket_draft(
     let (raw, _) = extract_reply_and_tool_calls(&resp);
     parse_ticket_draft(&raw)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    #[test]
+    fn collect_workspace_artifacts_excludes_gitignored_cargo_lock_and_tracks_commits() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("crate-repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join(".gitignore"), "/target\nCargo.lock\n").unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        let before_head = capture_git_head(&repo);
+        let before_snap = snapshot_workspace_files(&repo);
+
+        // Simulate agent editing src/lib.rs, committing it, creating an untracked test file,
+        // and cargo generating a gitignored Cargo.lock
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        Command::new("git")
+            .args(["add", "src/lib.rs"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(Command::new("git")
+            .args(["commit", "-q", "-m", "update a"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("src/extra.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(repo.join("Cargo.lock"), "# auto-generated lockfile\n").unwrap();
+
+        let after_snap = snapshot_workspace_files(&repo);
+        let artifacts =
+            collect_workspace_artifacts(&repo, before_head.as_deref(), &before_snap, &after_snap);
+
+        assert!(
+            !artifacts.iter().any(|a| a.path == "Cargo.lock"),
+            "gitignored Cargo.lock must be excluded, got {artifacts:?}"
+        );
+        assert!(artifacts
+            .iter()
+            .any(|a| a.path == "src/lib.rs" && a.kind == ArtifactKind::Modified));
+        assert!(artifacts
+            .iter()
+            .any(|a| a.path == "src/extra.rs" && a.kind == ArtifactKind::Created));
+    }
+
+    #[test]
+    fn collect_workspace_artifacts_falls_back_to_snapshot_for_non_git_folder() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("plain");
+        std::fs::create_dir_all(&ws).unwrap();
+        let before = snapshot_workspace_files(&ws);
+        std::fs::write(ws.join("hello.txt"), "hi\n").unwrap();
+        let after = snapshot_workspace_files(&ws);
+
+        let artifacts = collect_workspace_artifacts(&ws, None, &before, &after);
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].path, "hello.txt");
+        assert_eq!(artifacts[0].kind, ArtifactKind::Created);
+    }
+}
+
 

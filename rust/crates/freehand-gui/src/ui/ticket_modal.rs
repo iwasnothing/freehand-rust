@@ -8,12 +8,86 @@ use crate::skills::{
 };
 use crate::ui::board::KanbanApp;
 use crate::ui::markdown::{render_markdown, summarize_one_line};
+use crate::ui::scrollbar::render_vertical_scrollbar;
 use crate::ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, rgb, rgba, Context, Entity, FontWeight, MouseButton, PathPromptOptions,
+    ScrollHandle,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+pub fn objective_placeholder_for(task_type: TaskType) -> &'static str {
+    match task_type {
+        TaskType::Coding => "e.g. Add rate limiter with unit tests",
+        TaskType::General => "e.g. Summarize quarterly metrics into report.md",
+    }
+}
+
+pub fn description_placeholder_for(task_type: TaskType) -> &'static str {
+    match task_type {
+        TaskType::Coding => "Detailed coding instructions, files, and constraints...",
+        TaskType::General => "Detailed task instructions and context...",
+    }
+}
+
+pub fn acceptance_placeholder_for(task_type: TaskType) -> &'static str {
+    match task_type {
+        TaskType::Coding => {
+            "- Feature implemented cleanly\n- Unit & integration tests added and all tests pass"
+        }
+        TaskType::General => "- Output file created in workspace\n- Meets all requirements cleanly",
+    }
+}
+
+pub fn skill_search_placeholder_for(task_type: TaskType) -> &'static str {
+    match task_type {
+        TaskType::Coding => "Filter best-practice or workspace skills...",
+        TaskType::General => "Filter preset or workspace skills...",
+    }
+}
+
+/// Validates the Workspace Folder input live so task text or missing folders are caught
+/// before the user attempts to submit.
+pub fn validate_workspace_input(raw: &str, will_auto_clone: bool) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Workspace folder is required.".into());
+    }
+    if trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("# ")
+        || trimmed.contains("pub fn ")
+        || trimmed.contains("def ")
+        || trimmed.contains("function ")
+    {
+        return Err(
+            "Looks like task text rather than a folder path — enter or browse for a local directory."
+                .into(),
+        );
+    }
+
+    let path = Path::new(trimmed);
+    if !will_auto_clone {
+        if !path.exists() {
+            return Err(format!(
+                "Folder does not exist: {} — browse or enter a valid directory.",
+                path.display()
+            ));
+        }
+        if !path.is_dir() {
+            return Err(format!(
+                "Path is not a directory: {}",
+                path.display()
+            ));
+        }
+    } else if path.exists() && !path.is_dir() {
+        return Err(format!("Path is not a directory: {}", path.display()));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillCategoryFilter {
@@ -90,6 +164,7 @@ impl SkillCategoryFilter {
 
 pub struct CreateTicketModalState {
     pub task_type: TaskType,
+    pub scroll_handle: ScrollHandle,
     // Coding ticket fields
     pub repo_url: Entity<TextInput>,
     pub repo_branch: Entity<TextInput>,
@@ -122,11 +197,13 @@ pub struct CreateTicketModalState {
     // AI draft & error state
     pub generating: bool,
     pub generation_seq: u64,
+    pub ai_draft_applied: bool,
     pub error: Option<String>,
 }
 
 impl CreateTicketModalState {
     pub fn new(default_workspace: &Path, cx: &mut Context<KanbanApp>) -> Self {
+        let initial_type = TaskType::Coding;
         let repo_url = cx.new(|cx| {
             TextInput::new(
                 cx,
@@ -144,22 +221,15 @@ impl CreateTicketModalState {
                 1,
             )
         });
-        let objective = cx.new(|cx| TextInput::new(cx, "e.g. Add rate limiter with unit tests", false, 1));
+        let objective =
+            cx.new(|cx| TextInput::new(cx, objective_placeholder_for(initial_type), false, 1));
         let description = cx.new(|cx| {
-            TextInput::new(
-                cx,
-                "Detailed task instructions and implementation context...",
-                true,
-                3,
-            )
+            TextInput::new(cx, description_placeholder_for(initial_type), true, 5)
+                .with_fixed_lines(5)
         });
         let acceptance_criteria = cx.new(|cx| {
-            TextInput::new(
-                cx,
-                "- Feature implemented cleanly\n- Unit & integration tests added and all tests pass",
-                true,
-                3,
-            )
+            TextInput::new(cx, acceptance_placeholder_for(initial_type), true, 5)
+                .with_fixed_lines(5)
         });
         let ws_str = default_workspace.to_string_lossy().to_string();
         let workspace = cx.new(|cx| {
@@ -168,7 +238,7 @@ impl CreateTicketModalState {
             input
         });
         let skill_search = cx.new(|cx| {
-            TextInput::new(cx, "Filter best-practice or workspace skills...", false, 1)
+            TextInput::new(cx, skill_search_placeholder_for(initial_type), false, 1)
         });
 
         let available_workspace_skills = discover_workspace_skills(default_workspace);
@@ -187,7 +257,8 @@ impl CreateTicketModalState {
         }
 
         Self {
-            task_type: TaskType::Coding,
+            task_type: initial_type,
+            scroll_handle: ScrollHandle::new(),
             repo_url,
             repo_branch,
             language: ProgrammingLanguage::Auto,
@@ -216,6 +287,7 @@ impl CreateTicketModalState {
             skill_notice,
             generating: false,
             generation_seq: 0,
+            ai_draft_applied: false,
             error: None,
         }
     }
@@ -246,11 +318,43 @@ pub fn render_create_ticket_modal(
     let skill_search = modal.skill_search.clone();
     let search_query = modal.skill_search.read(cx).text().trim().to_lowercase();
 
+    let obj_text = modal.objective.read(cx).text();
+    let ac_text = modal.acceptance_criteria.read(cx).text();
     let ws_raw = modal.workspace.read(cx).text();
     let ws_path = PathBuf::from(ws_raw.trim());
     let repo_url_text = modal.repo_url.read(cx).text();
     let effective_lang = modal.effective_language();
     let detected_test_cmd = detect_test_command(&ws_path, effective_lang);
+
+    let repo_url_err = if is_coding && !repo_url_text.trim().is_empty() {
+        normalize_repo_url(&repo_url_text).err()
+    } else {
+        None
+    };
+    let will_auto_clone = is_coding
+        && !repo_url_text.trim().is_empty()
+        && repo_url_err.is_none()
+        && !modal.repo_cloned;
+    let workspace_validation = validate_workspace_input(&ws_raw, will_auto_clone);
+    let workspace_err = workspace_validation.as_ref().err().cloned();
+    let can_submit = !modal.cloning
+        && repo_url_err.is_none()
+        && !obj_text.trim().is_empty()
+        && !ac_text.trim().is_empty()
+        && workspace_validation.is_ok();
+    let submit_block_hint: Option<&'static str> = if modal.cloning {
+        Some("Waiting for repository clone…")
+    } else if repo_url_err.is_some() {
+        Some("Fix GitHub repository URL to create ticket")
+    } else if workspace_err.is_some() {
+        Some("Fix workspace folder path to create ticket")
+    } else if obj_text.trim().is_empty() {
+        Some("Enter an Objective to create ticket")
+    } else if ac_text.trim().is_empty() {
+        Some("Enter Acceptance Criteria to create ticket")
+    } else {
+        None
+    };
 
     let clone_dest_preview = if !repo_url_text.trim().is_empty() && !modal.repo_cloned {
         normalize_repo_url(&repo_url_text)
@@ -426,68 +530,75 @@ pub fn render_create_ticket_modal(
                                 ),
                         ),
                 )
-                // 2. Scrollable Form Body
+                // 2. Scrollable Form Body (with visible vertical scrollbar)
                 .child(
                     div()
-                        .id("create-ticket-scroll-body")
+                        .relative()
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
-                        .px_6()
-                        .py_4()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        // Step 1: Task Type Selector (Coding first, General base)
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .id("create-ticket-scroll-body")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&modal.scroll_handle)
+                                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                                .pl_6()
+                                .pr_7()
+                                .py_4()
                                 .flex()
                                 .flex_col()
-                                .gap_2()
+                                .gap_3p5()
+                                // Step 1: Task Type Selector (Coding first, General base)
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
+                                        .flex_col()
+                                        .gap_2()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xcbd5e1))
-                                                .child("Task Type"),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0xcbd5e1))
+                                                        .child("Task Type"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x64748b))
+                                                        .child("Select a task workflow (extends base form)"),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(rgb(0x64748b))
-                                                .child("Select a task workflow (extends base form)"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap_2p5()
-                                        .children(TaskType::ALL.into_iter().enumerate().map(
-                                            |(ix, tt)| {
-                                                let active = modal.task_type == tt;
-                                                let accent = rgb(tt.accent_hex());
-                                                div()
-                                                    .id(("task-type-card", ix))
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .p_3()
-                                                    .rounded_lg()
-                                                    .bg(if active {
-                                                        if tt == TaskType::Coding {
-                                                            rgba(0x10b9811a)
-                                                        } else {
-                                                            rgba(0x38bdf81a)
-                                                        }
-                                                    } else {
-                                                        rgb(0x0f172a)
-                                                    })
+                                                .flex()
+                                                .flex_row()
+                                                .gap_2p5()
+                                                .children(TaskType::ALL.into_iter().enumerate().map(
+                                                    |(ix, tt)| {
+                                                        let active = modal.task_type == tt;
+                                                        let accent = rgb(tt.accent_hex());
+                                                        div()
+                                                            .id(("task-type-card", ix))
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .p_2p5()
+                                                            .rounded_lg()
+                                                            .bg(if active {
+                                                                if tt == TaskType::Coding {
+                                                                    rgba(0x10b9811a)
+                                                                } else {
+                                                                    rgba(0x38bdf81a)
+                                                                }
+                                                            } else {
+                                                                rgb(0x0f172a)
+                                                            })
                                                     .border_1()
                                                     .border_color(if active {
                                                         accent
@@ -555,6 +666,8 @@ pub fn render_create_ticket_modal(
                                 repo_url_input,
                                 repo_branch_input,
                                 test_command_input,
+                                !repo_url_text.trim().is_empty(),
+                                repo_url_err,
                                 clone_dest_preview,
                                 detected_test_cmd,
                                 cx,
@@ -616,6 +729,21 @@ pub fn render_create_ticket_modal(
                                         ),
                                 ),
                         )
+                        .when(modal.ai_draft_applied, |body| {
+                            body.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgba(0x8b5cf61a))
+                                    .border_1()
+                                    .border_color(rgba(0x8b5cf655))
+                                    .text_xs()
+                                    .text_color(rgb(0xc4b5fd))
+                                    .child("✨ AI draft applied — review and trim scope if needed."),
+                            )
+                        })
                         .child(div().flex_shrink_0().child(field_block("Task Description", description)))
                         .child(
                             div()
@@ -660,7 +788,16 @@ pub fn render_create_ticket_modal(
                                         .flex_row()
                                         .gap_2()
                                         .items_center()
-                                        .child(div().flex_1().child(workspace))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .rounded_md()
+                                                .when(workspace_err.is_some(), |d| {
+                                                    d.border_1().border_color(rgb(0xef4444))
+                                                })
+                                                .child(workspace),
+                                        )
                                         .child(
                                             div()
                                                 .id("browse-workspace-btn")
@@ -707,7 +844,21 @@ pub fn render_create_ticket_modal(
                                                     }),
                                                 ),
                                         ),
-                                ),
+                                )
+                                .when_some(workspace_err, |d, err| {
+                                    d.child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgba(0xef44441a))
+                                            .border_1()
+                                            .border_color(rgba(0xef444466))
+                                            .text_xs()
+                                            .text_color(rgb(0xfca5a5))
+                                            .child(format!("⚠ {err}")),
+                                    )
+                                }),
                         )
                         // Agent Skills Section (Language Best-Practice Library when Coding)
                         .child(
@@ -1228,6 +1379,12 @@ pub fn render_create_ticket_modal(
                                     .child(msg),
                             )
                         }),
+                        )
+                        .child(render_vertical_scrollbar(
+                            "create-modal-sb",
+                            &modal.scroll_handle,
+                            cx,
+                        )),
                 )
                 // 3. Sticky Footer
                 .child(
@@ -1238,85 +1395,121 @@ pub fn render_create_ticket_modal(
                         .border_t_1()
                         .border_color(rgb(0x334155))
                         .flex()
-                        .justify_end()
-                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
                         .child(
                             div()
-                                .id("cancel-create-ticket")
-                                .px_4()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgb(0x334155))
-                                .hover(|s| s.bg(rgb(0x475569)))
-                                .text_sm()
-                                .text_color(rgb(0xe2e8f0))
-                                .cursor_pointer()
-                                .child("Cancel")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_create_modal(cx);
-                                    }),
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(if submit_block_hint.is_some() {
+                                    rgb(0xfbbf24)
+                                } else {
+                                    rgb(0x64748b)
+                                })
+                                .child(
+                                    submit_block_hint
+                                        .unwrap_or("Ready to enqueue ticket in To-Do"),
                                 ),
                         )
                         .child(
                             div()
-                                .id("submit-create-ticket")
-                                .px_4()
-                                .py_2()
-                                .rounded_md()
-                                .bg(if is_coding {
-                                    rgb(0x059669)
-                                } else {
-                                    rgb(0x0284c7)
-                                })
-                                .hover(|s| {
-                                    if is_coding {
-                                        s.bg(rgb(0x047857))
-                                    } else {
-                                        s.bg(rgb(0x0369a1))
-                                    }
-                                })
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .cursor_pointer()
-                                .child(submit_label)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.submit_create_ticket(cx);
-                                    }),
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("cancel-create-ticket")
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(rgb(0x334155))
+                                        .hover(|s| s.bg(rgb(0x475569)))
+                                        .text_sm()
+                                        .text_color(rgb(0xe2e8f0))
+                                        .cursor_pointer()
+                                        .child("Cancel")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.close_create_modal(cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("submit-create-ticket")
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(if !can_submit {
+                                            rgb(0x334155)
+                                        } else if is_coding {
+                                            rgb(0x059669)
+                                        } else {
+                                            rgb(0x0284c7)
+                                        })
+                                        .hover(|s| {
+                                            if !can_submit {
+                                                s
+                                            } else if is_coding {
+                                                s.bg(rgb(0x047857))
+                                            } else {
+                                                s.bg(rgb(0x0369a1))
+                                            }
+                                        })
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if can_submit {
+                                            rgb(0xffffff)
+                                        } else {
+                                            rgb(0x94a3b8)
+                                        })
+                                        .when(can_submit, |d| {
+                                            d.cursor_pointer().on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.submit_create_ticket(cx);
+                                                }),
+                                            )
+                                        })
+                                        .child(submit_label),
                                 ),
                         ),
                 ),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_coding_setup_card(
     modal: &CreateTicketModalState,
     repo_url_input: Entity<TextInput>,
     repo_branch_input: Entity<TextInput>,
     test_command_input: Entity<TextInput>,
+    has_repo_url: bool,
+    repo_url_err: Option<String>,
     clone_dest_preview: Option<String>,
     detected_test_cmd: Option<String>,
     cx: &mut Context<KanbanApp>,
 ) -> impl IntoElement {
     let cloning = modal.cloning;
     let gh_loading = modal.gh_loading;
+    let can_clone_now = !cloning && has_repo_url && repo_url_err.is_none();
 
     div()
         .flex_shrink_0()
-        .p_3p5()
+        .p_3()
         .rounded_lg()
         .bg(rgb(0x0f172a))
         .border_1()
         .border_color(rgba(0x10b98166))
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2p5()
         // Card Header
         .child(
             div()
@@ -1413,7 +1606,16 @@ fn render_coding_setup_card(
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().min_w_0().child(repo_url_input))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .rounded_md()
+                                .when(repo_url_err.is_some(), |d| {
+                                    d.border_1().border_color(rgb(0xef4444))
+                                })
+                                .child(repo_url_input),
+                        )
                         .child(div().w(px(136.0)).flex_shrink_0().child(repo_branch_input))
                         .child(
                             div()
@@ -1422,32 +1624,51 @@ fn render_coding_setup_card(
                                 .px_3()
                                 .py_2()
                                 .rounded_md()
-                                .bg(if cloning {
-                                    rgb(0x475569)
-                                } else {
+                                .bg(if can_clone_now {
                                     rgb(0x059669)
+                                } else {
+                                    rgb(0x334155)
                                 })
                                 .hover(|s| {
-                                    if cloning {
-                                        s
-                                    } else {
+                                    if can_clone_now {
                                         s.bg(rgb(0x047857))
+                                    } else {
+                                        s
                                     }
                                 })
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .cursor_pointer()
-                                .child(if cloning { "Cloning…" } else { "Clone Now" })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|app, _, _, cx| {
-                                        cx.stop_propagation();
-                                        app.clone_create_github_repo(cx);
-                                    }),
-                                ),
+                                .text_color(if can_clone_now {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(0x94a3b8)
+                                })
+                                .when(can_clone_now, |d| {
+                                    d.cursor_pointer().on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            cx.stop_propagation();
+                                            app.clone_create_github_repo(cx);
+                                        }),
+                                    )
+                                })
+                                .child(if cloning { "Cloning…" } else { "Clone Now" }),
                         ),
                 )
+                .when_some(repo_url_err, |d, err| {
+                    d.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgba(0xef44441a))
+                            .border_1()
+                            .border_color(rgba(0xef444466))
+                            .text_xs()
+                            .text_color(rgb(0xfca5a5))
+                            .child(format!("⚠ {err}")),
+                    )
+                })
                 // Optional inline GitHub Repo Picker (from `gh repo list`)
                 .when(modal.gh_picker_open, |d| {
                     d.child(
@@ -1877,3 +2098,42 @@ fn field_block(label: &'static str, input: Entity<TextInput>) -> impl IntoElemen
         )
         .child(input)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_validation_rejects_task_text_and_empty_paths() {
+        assert!(validate_workspace_input("", false).is_err());
+        assert!(validate_workspace_input("   ", true).is_err());
+        assert!(
+            validate_workspace_input("- pub fn truncate_to_width(s: &str, max: usize)", false)
+                .is_err()
+        );
+        assert!(
+            validate_workspace_input("- pub fn truncate_to_width(s: &str, max: usize)", true)
+                .is_err()
+        );
+        assert!(validate_workspace_input("line1\nline2", true).is_err());
+    }
+
+    #[test]
+    fn workspace_validation_checks_directory_existence() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_str = tmp.path().to_string_lossy().to_string();
+        assert!(validate_workspace_input(&dir_str, false).is_ok());
+
+        let missing = tmp.path().join("does-not-exist-subdir");
+        let missing_str = missing.to_string_lossy().to_string();
+        assert!(validate_workspace_input(&missing_str, false).is_err());
+        assert!(validate_workspace_input(&missing_str, true).is_ok());
+
+        let file_path = tmp.path().join("README.md");
+        std::fs::write(&file_path, "hi").unwrap();
+        let file_str = file_path.to_string_lossy().to_string();
+        assert!(validate_workspace_input(&file_str, false).is_err());
+        assert!(validate_workspace_input(&file_str, true).is_err());
+    }
+}
+

@@ -1770,6 +1770,143 @@ async fn coding_ticket_independent_review_rejects_when_tests_fail() {
     assert_eq!(eval.exit_code, 1);
 }
 
+#[tokio::test]
+async fn coding_ticket_tracks_active_stage_and_excludes_gitignored_cargo_lock_from_artifacts() {
+    use freehand_gui::coding::{CodingTicketConfig, ProgrammingLanguage, TaskType};
+    use freehand_gui::model::RunStage;
+    use std::process::Command;
+
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("rust-lib-repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join(".gitignore"), "Cargo.lock\n/target\n").unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    )
+    .unwrap();
+
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "Test User"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "initial commit"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket_with_options(
+            NewTicketInput {
+                objective: "Add truncate_to_width helper".into(),
+                description: "Update src/lib.rs".into(),
+                acceptance_criteria: "- src/lib.rs updated\n- tests pass".into(),
+                workspace_dir: repo.clone(),
+            },
+            TaskType::Coding,
+            Some(CodingTicketConfig {
+                repo_url: None,
+                branch: None,
+                language: ProgrammingLanguage::Rust,
+                detected_language: Some(ProgrammingLanguage::Rust),
+                run_all_tests: true,
+                // Simulates `cargo test` generating a gitignored Cargo.lock during test execution
+                test_command: Some("printf 'version = 3\\n' > Cargo.lock && echo 'ok'".into()),
+                repo_cloned: false,
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+
+    // Verify BoardStore::set_active_stage transitions cleanly for an active run and clears on completion
+    {
+        let run_id = "stage-probe-run";
+        assert!(store
+            .start_agent_run(
+                &ticket.id,
+                Column::ToDo,
+                Column::InProgress,
+                run_id,
+                "Stage probe",
+            )
+            .unwrap());
+        assert_eq!(
+            store.get_ticket(&ticket.id).unwrap().active_stage,
+            Some(RunStage::Planning)
+        );
+        store
+            .set_active_stage(&ticket.id, run_id, RunStage::Testing)
+            .unwrap();
+        assert_eq!(
+            store.get_ticket(&ticket.id).unwrap().active_stage,
+            Some(RunStage::Testing)
+        );
+        // Move back to ToDo to run the real scripted workflow end-to-end
+        store.move_ticket_manual(&ticket.id, Column::ToDo).unwrap();
+        assert_eq!(store.get_ticket(&ticket.id).unwrap().active_stage, None);
+    }
+
+    let llm = ScriptedLlm::new(vec![
+        text_response("1. Update src/lib.rs"),
+        bash_call_response(
+            "edit_lib",
+            "printf 'pub fn greet() -> &\\x27static str { \"hello\" }\\n' > src/lib.rs",
+        ),
+        text_response("Updated src/lib.rs."),
+        text_response(r#"{"passed": true, "summary": "Self pass", "gap_analysis": ""}"#),
+        text_response(r#"{"passed": true, "summary": "Review pass", "gap_analysis": ""}"#),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+    wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(10)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let final_ticket = store.get_ticket(&ticket.id).unwrap();
+    assert_eq!(
+        final_ticket.active_stage, None,
+        "active_stage must clear once execution and review complete"
+    );
+    assert!(
+        repo.join("Cargo.lock").exists(),
+        "test command should have generated Cargo.lock on disk"
+    );
+    let artifact_paths: Vec<&str> = final_ticket
+        .artifacts
+        .iter()
+        .map(|a| a.path.as_str())
+        .collect();
+    assert!(
+        artifact_paths.contains(&"src/lib.rs"),
+        "expected tracked src/lib.rs in artifacts, got {artifact_paths:?}"
+    );
+    assert!(
+        !artifact_paths.contains(&"Cargo.lock"),
+        "gitignored Cargo.lock must be excluded from Files Changed artifacts, got {artifact_paths:?}"
+    );
+}
+
 
 
 

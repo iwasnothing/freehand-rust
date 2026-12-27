@@ -1,12 +1,16 @@
 use crate::memory::{MemoryEdgeView, MemoryItemView, TicketMemoryView};
-use crate::model::{now_ms, ArtifactKind, ChatRole, Column, Ticket, TraceEntry, TraceKind};
+use crate::model::{now_ms, ArtifactKind, ChatRole, Column, RunStage, Ticket, TraceEntry, TraceKind};
 use crate::ui::board::KanbanApp;
 use crate::ui::markdown::{
     count_plan_steps, render_code_box, render_inline_markdown, render_markdown, summarize_one_line,
 };
 use crate::ui::memory_explorer::{edge_rel_hex, item_kind_hex};
+use crate::ui::scrollbar::render_vertical_scrollbar;
 use crate::ui::text_input::TextInput;
-use gpui::{div, prelude::*, px, rgb, rgba, AnyElement, Context, Entity, FontWeight, MouseButton};
+use gpui::{
+    div, prelude::*, px, rgb, rgba, AnyElement, Context, Entity, FontWeight, MouseButton,
+    ScrollHandle,
+};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +107,10 @@ impl TraceFilter {
 pub struct DetailPanelState {
     pub ticket_id: String,
     pub active_tab: DetailTab,
+    pub overview_scroll: ScrollHandle,
+    pub trace_scroll: ScrollHandle,
+    pub memory_scroll: ScrollHandle,
+    pub chat_scroll: ScrollHandle,
     pub outcome_expanded: bool,
     pub brief_expanded: bool,
     pub plan_expanded: bool,
@@ -130,6 +138,7 @@ impl DetailPanelState {
                 true,
                 3,
             )
+            .with_fixed_lines(3)
         });
         let chat_input = cx.new(|cx| {
             TextInput::new(
@@ -138,6 +147,7 @@ impl DetailPanelState {
                 true,
                 2,
             )
+            .with_fixed_lines(2)
         });
         let memory_search_input = cx.new(|cx| {
             TextInput::new(
@@ -150,8 +160,15 @@ impl DetailPanelState {
         Self {
             ticket_id,
             active_tab: DetailTab::Overview,
+            overview_scroll: ScrollHandle::new(),
+            trace_scroll: ScrollHandle::new(),
+            memory_scroll: ScrollHandle::new(),
+            chat_scroll: ScrollHandle::new(),
             outcome_expanded: true,
-            brief_expanded: matches!(initial_column, Column::ToDo | Column::HumanReview),
+            brief_expanded: matches!(
+                initial_column,
+                Column::ToDo | Column::InProgress | Column::HumanReview
+            ),
             plan_expanded: false,
             gap_expanded: false,
             expanded_skill_id: None,
@@ -468,7 +485,19 @@ pub fn render_detail_panel(
                             } else {
                                 format!("Iter {}", ticket.current_iteration)
                             };
+                            let iter_sub = if let Some(stage) = ticket.active_stage {
+                                stage.label()
+                            } else if ticket.active_run_id.is_some() {
+                                "Agent running"
+                            } else {
+                                ticket.column.label()
+                            };
                             let total_tok = ticket.usage.total_tokens();
+                            let usage_title = if ticket.usage.cost_known {
+                                "USAGE & COST"
+                            } else {
+                                "TOKEN USAGE"
+                            };
                             let usage_val = if total_tok > 0 {
                                 format_tokens(total_tok)
                             } else if ticket.usage.llm_calls > 0 {
@@ -484,9 +513,10 @@ pub fn render_detail_panel(
                                 )
                             } else if total_tok > 0 {
                                 format!(
-                                    "{} in • {} out",
+                                    "{} in • {} out • {} calls",
                                     format_tokens(ticket.usage.input_tokens),
-                                    format_tokens(ticket.usage.output_tokens)
+                                    format_tokens(ticket.usage.output_tokens),
+                                    ticket.usage.llm_calls
                                 )
                             } else {
                                 "No LLM usage yet".to_string()
@@ -498,11 +528,7 @@ pub fn render_detail_panel(
                                 .child(kpi_tile(
                                     "ITERATION & TIME",
                                     iter_val,
-                                    if ticket.active_run_id.is_some() {
-                                        "Agent running"
-                                    } else {
-                                        ticket.column.label()
-                                    },
+                                    iter_sub,
                                     ticket.column.accent_hex(),
                                 ))
                                 .child(kpi_tile(
@@ -537,7 +563,7 @@ pub fn render_detail_panel(
                                     0x818cf8,
                                 ))
                                 .child(kpi_tile(
-                                    "USAGE & COST",
+                                    usage_title,
                                     usage_val,
                                     &usage_sub,
                                     if ticket.usage.cost_known {
@@ -546,6 +572,18 @@ pub fn render_detail_panel(
                                         0x34d399
                                     },
                                 ))
+                        })
+                        // Row 3.5: Live Execution Pipeline Stepper (while an agent is actively running)
+                        .when_some(ticket.active_stage, |this, stage| {
+                            let show_clone = stage == RunStage::Cloning
+                                || ticket
+                                    .coding_config()
+                                    .is_some_and(|c| c.repo_url.is_some());
+                            let show_tests = stage == RunStage::Testing
+                                || ticket
+                                    .coding_config()
+                                    .is_some_and(|c| c.run_all_tests);
+                            this.child(render_live_pipeline_stepper(stage, show_clone, show_tests))
                         })
                         // Blocked Banner (rendered Markdown)
                         .when_some(ticket.blocked_reason.clone(), |this, reason| {
@@ -675,14 +713,22 @@ fn render_overview_tab(
         || ticket.latest_test_evaluation.is_some();
 
     div()
-        .id("overview-scroll-body")
+        .relative()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
-        .p_6()
-        .flex()
-        .flex_col()
-        .gap_4()
+        .child(
+            div()
+                .id("overview-scroll-body")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&panel.overview_scroll)
+                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                .pl_6()
+                .pr_7()
+                .py_6()
+                .flex()
+                .flex_col()
+                .gap_4()
         // 1. Unified Outcome Hero Card (Files Changed + Automated Tests + Full Review Verdict + Full Completion Summary)
         .when(has_outcome, |this| {
             let (accent_hex, badge) = match &ticket.latest_review_result {
@@ -1303,6 +1349,12 @@ fn render_overview_tab(
                         )),
                 ),
         )
+        )
+        .child(render_vertical_scrollbar(
+            "overview-sb",
+            &panel.overview_scroll,
+            cx,
+        ))
 }
 
 fn render_memory_tab(panel: &DetailPanelState, cx: &mut Context<KanbanApp>) -> impl IntoElement {
@@ -1416,62 +1468,78 @@ fn render_memory_tab(panel: &DetailPanelState, cx: &mut Context<KanbanApp>) -> i
         // Scrollable Memory Sections
         .child(
             div()
-                .id("ticket-memory-scroll-body")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .p_6()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .when(view.is_none(), |this| {
-                    this.child(
-                        div()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(rgb(0x1e293b))
-                            .border_1()
-                            .border_color(rgb(0x334155))
-                            .text_xs()
-                            .text_color(rgb(0x94a3b8))
-                            .child("Loading ticket memory from grit-core…"),
-                    )
-                })
-                .when_some(view, |this, v| {
-                    let show_ticket =
-                        matches!(scope, TicketMemoryScope::All | TicketMemoryScope::Ticket);
-                    let show_ws =
-                        matches!(scope, TicketMemoryScope::All | TicketMemoryScope::Workspace);
-                    let show_global =
-                        matches!(scope, TicketMemoryScope::All | TicketMemoryScope::Global);
-                    this.when(show_ticket, |el| {
-                        el.child(render_ticket_memory_section(
-                            "Ticket Episodic Memory",
-                            &v.ticket_group,
-                            0xa78bfa,
-                            &v.ticket_items,
-                            &v.edges_by_node,
-                        ))
-                    })
-                    .when(show_ws, |el| {
-                        el.child(render_ticket_memory_section(
-                            "Workspace Knowledge",
-                            &v.workspace_group,
-                            0x34d399,
-                            &v.workspace_items,
-                            &v.edges_by_node,
-                        ))
-                    })
-                    .when(show_global, |el| {
-                        el.child(render_ticket_memory_section(
-                            "Global Rules & Lessons",
-                            "global",
-                            0x22d3ee,
-                            &v.global_items,
-                            &v.edges_by_node,
-                        ))
-                    })
-                }),
+                .child(
+                    div()
+                        .id("ticket-memory-scroll-body")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&panel.memory_scroll)
+                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                        .pl_6()
+                        .pr_7()
+                        .py_6()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .when(view.is_none(), |this| {
+                            this.child(
+                                div()
+                                    .p_4()
+                                    .rounded_lg()
+                                    .bg(rgb(0x1e293b))
+                                    .border_1()
+                                    .border_color(rgb(0x334155))
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("Loading ticket memory from grit-core…"),
+                            )
+                        })
+                        .when_some(view, |this, v| {
+                            let show_ticket =
+                                matches!(scope, TicketMemoryScope::All | TicketMemoryScope::Ticket);
+                            let show_ws = matches!(
+                                scope,
+                                TicketMemoryScope::All | TicketMemoryScope::Workspace
+                            );
+                            let show_global =
+                                matches!(scope, TicketMemoryScope::All | TicketMemoryScope::Global);
+                            this.when(show_ticket, |el| {
+                                el.child(render_ticket_memory_section(
+                                    "Ticket Episodic Memory",
+                                    &v.ticket_group,
+                                    0xa78bfa,
+                                    &v.ticket_items,
+                                    &v.edges_by_node,
+                                ))
+                            })
+                            .when(show_ws, |el| {
+                                el.child(render_ticket_memory_section(
+                                    "Workspace Knowledge",
+                                    &v.workspace_group,
+                                    0x34d399,
+                                    &v.workspace_items,
+                                    &v.edges_by_node,
+                                ))
+                            })
+                            .when(show_global, |el| {
+                                el.child(render_ticket_memory_section(
+                                    "Global Rules & Lessons",
+                                    "global",
+                                    0x22d3ee,
+                                    &v.global_items,
+                                    &v.edges_by_node,
+                                ))
+                            })
+                        }),
+                )
+                .child(render_vertical_scrollbar(
+                    "ticket-memory-sb",
+                    &panel.memory_scroll,
+                    cx,
+                )),
         )
 }
 
@@ -1629,6 +1697,13 @@ fn render_trace_tab(
             .iter()
             .all(|(ix, _)| panel.expanded_traces.contains(ix));
 
+    let show_tests_filter = ticket.is_coding()
+        || panel.trace_filter == TraceFilter::Tests
+        || ticket
+            .trace
+            .iter()
+            .any(|e| matches!(e.kind, TraceKind::TestRun));
+
     div()
         .flex_1()
         .min_h_0()
@@ -1646,7 +1721,11 @@ fn render_trace_tab(
                 .justify_between()
                 .gap_2()
                 .child(div().flex().items_center().gap_1p5().children(
-                    TraceFilter::ALL.into_iter().enumerate().map(|(i, f)| {
+                    TraceFilter::ALL
+                        .into_iter()
+                        .filter(|f| *f != TraceFilter::Tests || show_tests_filter)
+                        .enumerate()
+                        .map(|(i, f)| {
                         let active = panel.trace_filter == f;
                         div()
                             .id(("trace-filter", i))
@@ -1710,37 +1789,51 @@ fn render_trace_tab(
         // Scrollable Trace List
         .child(
             div()
-                .id("trace-scroll-body")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .p_6()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .when(filtered.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .p_6()
-                            .rounded_lg()
-                            .bg(rgb(0x1e293b))
-                            .border_1()
-                            .border_color(rgb(0x334155))
-                            .text_xs()
-                            .text_color(rgb(0x94a3b8))
-                            .child("No trace entries match this filter."),
-                    )
-                })
-                .children(filtered.into_iter().map(|(ix, entry)| {
-                    render_trace_card(
-                        ix,
-                        entry,
-                        ticket.created_at_ms,
-                        panel.expanded_traces.contains(&ix),
-                        "trace-row",
-                        cx,
-                    )
-                })),
+                .child(
+                    div()
+                        .id("trace-scroll-body")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&panel.trace_scroll)
+                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                        .pl_6()
+                        .pr_7()
+                        .py_6()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when(filtered.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .p_6()
+                                    .rounded_lg()
+                                    .bg(rgb(0x1e293b))
+                                    .border_1()
+                                    .border_color(rgb(0x334155))
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("No trace entries match this filter."),
+                            )
+                        })
+                        .children(filtered.into_iter().map(|(ix, entry)| {
+                            render_trace_card(
+                                ix,
+                                entry,
+                                ticket.created_at_ms,
+                                panel.expanded_traces.contains(&ix),
+                                "trace-row",
+                                cx,
+                            )
+                        })),
+                )
+                .child(render_vertical_scrollbar(
+                    "trace-sb",
+                    &panel.trace_scroll,
+                    cx,
+                )),
         )
 }
 
@@ -1787,163 +1880,176 @@ fn render_chat_tab(
         // Scrollable chat messages
         .child(
             div()
-                .id("chat-scroll-body")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .px_6()
-                .pt_6()
-                .pb_10()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .when(ticket.chat_history.is_empty() && !chat_busy, |this| {
-                    this.child(
-                        div()
-                            .flex_shrink_0()
-                            .p_5()
-                            .rounded_lg()
-                            .bg(rgb(0x1e293b))
-                            .border_1()
-                            .border_color(rgb(0x334155))
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf1f5f9))
-                                    .child("Start a conversation about this ticket"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x94a3b8))
-                                    .child("Ask why a decision was made, inspect workspace files or diffs, clarify acceptance criteria, or discuss next steps. The agent stays read-only unless you explicitly ask it to edit files."),
-                            ),
-                    )
-                })
-                .children(ticket.chat_history.iter().enumerate().map(|(ix, msg)| {
-                    let is_user = msg.role == ChatRole::User;
-                    let msg_id = msg.id.clone();
-                    let tools_expanded = panel.expanded_chat_tools.contains(&msg.id);
-                    let tool_count = msg.tool_summary.len();
-
+                .child(
                     div()
-                        .id(("chat-msg", ix))
-                        .w_full()
-                        .flex_shrink_0()
+                        .id("chat-scroll-body")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&panel.chat_scroll)
+                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                        .pl_6()
+                        .pr_7()
+                        .pt_6()
+                        .pb_10()
                         .flex()
-                        .justify_start()
-                        .when(is_user, |this| this.justify_end())
-                        .child(
+                        .flex_col()
+                        .gap_3()
+                        .when(ticket.chat_history.is_empty() && !chat_busy, |this| {
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .p_5()
+                                    .rounded_lg()
+                                    .bg(rgb(0x1e293b))
+                                    .border_1()
+                                    .border_color(rgb(0x334155))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf1f5f9))
+                                            .child("Start a conversation about this ticket"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x94a3b8))
+                                            .child("Ask why a decision was made, inspect workspace files or diffs, clarify acceptance criteria, or discuss next steps. The agent stays read-only unless you explicitly ask it to edit files."),
+                                    ),
+                            )
+                        })
+                        .children(ticket.chat_history.iter().enumerate().map(|(ix, msg)| {
+                            let is_user = msg.role == ChatRole::User;
+                            let msg_id = msg.id.clone();
+                            let tools_expanded = panel.expanded_chat_tools.contains(&msg.id);
+                            let tool_count = msg.tool_summary.len();
+
                             div()
-                                .w(if is_user { px(640.0) } else { px(780.0) })
-                                .max_w_full()
-                                .p_3p5()
-                                .rounded_lg()
-                                .bg(if is_user {
-                                    rgba(0x0284c722)
-                                } else {
-                                    rgb(0x1e293b)
-                                })
-                                .border_1()
-                                .border_color(if is_user {
-                                    rgb(0x0284c7)
-                                } else {
-                                    rgb(0x334155)
-                                })
+                                .id(("chat-msg", ix))
+                                .w_full()
+                                .flex_shrink_0()
                                 .flex()
-                                .flex_col()
-                                .gap_2()
+                                .justify_start()
+                                .when(is_user, |this| this.justify_end())
                                 .child(
                                     div()
+                                        .w(if is_user { px(640.0) } else { px(780.0) })
+                                        .max_w_full()
+                                        .p_3p5()
+                                        .rounded_lg()
+                                        .bg(if is_user {
+                                            rgba(0x0284c722)
+                                        } else {
+                                            rgb(0x1e293b)
+                                        })
+                                        .border_1()
+                                        .border_color(if is_user {
+                                            rgb(0x0284c7)
+                                        } else {
+                                            rgb(0x334155)
+                                        })
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
+                                        .flex_col()
+                                        .gap_2()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(if is_user {
-                                                    rgb(0x7dd3fc)
-                                                } else {
-                                                    rgb(0x34d399)
-                                                })
-                                                .child(if is_user { "You" } else { "Agent" }),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(if is_user {
+                                                            rgb(0x7dd3fc)
+                                                        } else {
+                                                            rgb(0x34d399)
+                                                        })
+                                                        .child(if is_user { "You" } else { "Agent" }),
+                                                )
+                                                .when(tool_count > 0, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .id(("chat-tools-toggle", ix))
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .bg(rgb(0x0f172a))
+                                                            .border_1()
+                                                            .border_color(rgb(0x334155))
+                                                            .text_xs()
+                                                            .text_color(rgb(0x94a3b8))
+                                                            .hover(|s| s.text_color(rgb(0xf1f5f9)))
+                                                            .cursor_pointer()
+                                                            .child(format!(
+                                                                "{} {} workspace cmd{}",
+                                                                if tools_expanded { "▾" } else { "▸" },
+                                                                tool_count,
+                                                                if tool_count == 1 { "" } else { "s" }
+                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |app, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    app.toggle_chat_tools(
+                                                                        msg_id.clone(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            ),
+                                                    )
+                                                }),
                                         )
-                                        .when(tool_count > 0, |this| {
+                                        .when(tool_count > 0 && tools_expanded, |this| {
                                             this.child(
                                                 div()
-                                                    .id(("chat-tools-toggle", ix))
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x0f172a))
+                                                    .p_2()
+                                                    .rounded_md()
+                                                    .bg(rgb(0x020617))
                                                     .border_1()
-                                                    .border_color(rgb(0x334155))
-                                                    .text_xs()
-                                                    .text_color(rgb(0x94a3b8))
-                                                    .hover(|s| s.text_color(rgb(0xf1f5f9)))
-                                                    .cursor_pointer()
-                                                    .child(format!(
-                                                        "{} {} workspace cmd{}",
-                                                        if tools_expanded { "▾" } else { "▸" },
-                                                        tool_count,
-                                                        if tool_count == 1 { "" } else { "s" }
-                                                    ))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |app, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            app.toggle_chat_tools(
-                                                                msg_id.clone(),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    ),
+                                                    .border_color(rgb(0x1e293b))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .children(msg.tool_summary.iter().map(|line| {
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0x93c5fd))
+                                                            .child(render_inline_markdown(line))
+                                                    })),
                                             )
-                                        }),
+                                        })
+                                        .child(render_markdown(&msg.content)),
                                 )
-                                .when(tool_count > 0 && tools_expanded, |this| {
-                                    this.child(
-                                        div()
-                                            .p_2()
-                                            .rounded_md()
-                                            .bg(rgb(0x020617))
-                                            .border_1()
-                                            .border_color(rgb(0x1e293b))
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .children(msg.tool_summary.iter().map(|line| {
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(0x93c5fd))
-                                                    .child(render_inline_markdown(line))
-                                            })),
-                                    )
-                                })
-                                .child(render_markdown(&msg.content)),
-                        )
-                }))
-                .when(chat_busy, |this| {
-                    this.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_3p5()
-                            .py_2p5()
-                            .rounded_lg()
-                            .bg(rgba(0x38bdf81a))
-                            .border_1()
-                            .border_color(rgb(0x38bdf8))
-                            .text_xs()
-                            .text_color(rgb(0x7dd3fc))
-                            .child("● Agent is inspecting workspace & thinking…"),
-                    )
-                })
-                .child(div().h(px(16.0)).flex_shrink_0()),
+                        }))
+                        .when(chat_busy, |this| {
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded_lg()
+                                    .bg(rgba(0x38bdf81a))
+                                    .border_1()
+                                    .border_color(rgb(0x38bdf8))
+                                    .text_xs()
+                                    .text_color(rgb(0x7dd3fc))
+                                    .child("● Agent is inspecting workspace & thinking…"),
+                            )
+                        })
+                        .child(div().h(px(16.0)).flex_shrink_0()),
+                )
+                .child(render_vertical_scrollbar(
+                    "chat-sb",
+                    &panel.chat_scroll,
+                    cx,
+                )),
         )
         // Sticky Chat Composer
         .child(
@@ -2122,10 +2228,115 @@ fn render_trace_card(
                         TraceKind::ToolOutput => {
                             render_code_box(Some("output"), &entry.detail).into_any_element()
                         }
+                        TraceKind::TestRun => div()
+                            .id(("test-trace-output", ix))
+                            .max_h(px(320.0))
+                            .overflow_y_scroll()
+                            .child(render_code_box(Some("tests"), &entry.detail))
+                            .into_any_element(),
                         _ => render_markdown(&entry.detail).into_any_element(),
                     }),
             )
         })
+}
+
+fn render_live_pipeline_stepper(
+    active: RunStage,
+    show_clone: bool,
+    show_tests: bool,
+) -> impl IntoElement {
+    let mut steps: Vec<(usize, &'static str)> = Vec::with_capacity(6);
+    if show_clone {
+        steps.push((RunStage::Cloning.step_index(), "Clone"));
+    }
+    steps.push((RunStage::Planning.step_index(), "Plan"));
+    steps.push((RunStage::Executing.step_index(), "Execute"));
+    if show_tests {
+        steps.push((RunStage::Testing.step_index(), "Tests"));
+    }
+    steps.push((RunStage::SelfReviewing.step_index(), "Self-Review"));
+    steps.push((RunStage::AgentReviewing.step_index(), "Review"));
+
+    let active_idx = active.step_index();
+    let total = steps.len();
+
+    div()
+        .w_full()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(0x0b1222))
+        .border_1()
+        .border_color(rgba(0x38bdf855))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .children(steps.into_iter().enumerate().flat_map(|(pos, (step_ix, label))| {
+                    let is_done = step_ix < active_idx;
+                    let is_active = step_ix == active_idx;
+                    let (bg, border, fg, prefix) = if is_done {
+                        (
+                            rgba(0x10b98122),
+                            rgba(0x10b98166),
+                            rgb(0x6ee7b7),
+                            "✓ ",
+                        )
+                    } else if is_active {
+                        (
+                            rgba(0x38bdf828),
+                            rgb(0x38bdf8),
+                            rgb(0x7dd3fc),
+                            "● ",
+                        )
+                    } else {
+                        (rgb(0x1e293b), rgb(0x334155), rgb(0x64748b), "")
+                    };
+                    let mut els: Vec<AnyElement> = Vec::with_capacity(2);
+                    els.push(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .text_xs()
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(fg)
+                            .child(format!("{prefix}{label}"))
+                            .into_any_element(),
+                    );
+                    if pos + 1 < total {
+                        els.push(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x475569))
+                                .child("→")
+                                .into_any_element(),
+                        );
+                    }
+                    els
+                })),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0x7dd3fc))
+                .child(active.label()),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]

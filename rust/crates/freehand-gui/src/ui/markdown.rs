@@ -364,7 +364,7 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
                     push_styled_inner(
                         inner,
                         HighlightStyle {
-                            color: Some(rgb(0xf8fafc).into()),
+                            color: Some(rgb(0xffffff).into()),
                             font_weight: Some(FontWeight::BOLD),
                             font_style: Some(FontStyle::Italic),
                             ..Default::default()
@@ -387,7 +387,7 @@ pub fn parse_inline_styled(input: &str) -> (String, Vec<(Range<usize>, Highlight
                     push_styled_inner(
                         inner,
                         HighlightStyle {
-                            color: Some(rgb(0xf8fafc).into()),
+                            color: Some(rgb(0xffffff).into()),
                             font_weight: Some(FontWeight::BOLD),
                             ..Default::default()
                         },
@@ -643,20 +643,29 @@ fn render_block(block: MdBlock) -> AnyElement {
         MdBlock::Heading { level, text } => {
             let el = match level {
                 1 => div()
-                    .pt_1()
+                    .w_full()
+                    .pt_1p5()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(rgb(0x334155))
                     .text_base()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xf8fafc))
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_color(rgb(0xffffff))
                     .child(render_inline(&text)),
                 2 => div()
-                    .pt_1()
+                    .w_full()
+                    .pt_1p5()
+                    .pb_0p5()
+                    .border_b_1()
+                    .border_color(rgb(0x1e293b))
                     .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xf1f5f9))
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_color(rgb(0xf8fafc))
                     .child(render_inline(&text)),
                 _ => div()
+                    .pt_0p5()
                     .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(rgb(0x7dd3fc))
                     .child(render_inline(&text)),
             };
@@ -665,7 +674,7 @@ fn render_block(block: MdBlock) -> AnyElement {
         MdBlock::Paragraph(text) => div()
             .w_full()
             .text_xs()
-            .text_color(rgb(0xe2e8f0))
+            .text_color(rgb(0xcbd5e1))
             .child(render_inline(&text))
             .into_any_element(),
         MdBlock::BulletList(items) => div()
@@ -698,7 +707,7 @@ fn render_block(block: MdBlock) -> AnyElement {
                             .flex_1()
                             .min_w_0()
                             .text_xs()
-                            .text_color(rgb(0xe2e8f0))
+                            .text_color(rgb(0xcbd5e1))
                             .child(render_inline(&body)),
                     )
             }))
@@ -729,7 +738,7 @@ fn render_block(block: MdBlock) -> AnyElement {
                             .flex_1()
                             .min_w_0()
                             .text_xs()
-                            .text_color(rgb(0xe2e8f0))
+                            .text_color(rgb(0xcbd5e1))
                             .child(render_inline(&text)),
                     )
             }))

@@ -222,6 +222,52 @@ pub struct ReviewResult {
     pub timestamp_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStage {
+    Cloning,
+    Planning,
+    Executing,
+    Testing,
+    SelfReviewing,
+    AgentReviewing,
+}
+
+impl RunStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            RunStage::Cloning => "Cloning Repo",
+            RunStage::Planning => "Planning",
+            RunStage::Executing => "Executing",
+            RunStage::Testing => "Running Tests",
+            RunStage::SelfReviewing => "Self-Review",
+            RunStage::AgentReviewing => "Agent Review",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            RunStage::Cloning => "Cloning",
+            RunStage::Planning => "Planning",
+            RunStage::Executing => "Executing",
+            RunStage::Testing => "Testing",
+            RunStage::SelfReviewing => "Self-Review",
+            RunStage::AgentReviewing => "Review",
+        }
+    }
+
+    pub fn step_index(self) -> usize {
+        match self {
+            RunStage::Cloning => 0,
+            RunStage::Planning => 1,
+            RunStage::Executing => 2,
+            RunStage::Testing => 3,
+            RunStage::SelfReviewing => 4,
+            RunStage::AgentReviewing => 5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
@@ -236,6 +282,8 @@ pub struct Ticket {
     pub current_iteration: u32,
     pub review_rejections: u32,
     pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub active_stage: Option<RunStage>,
     pub blocked_reason: Option<String>,
     pub latest_plan: Option<String>,
     pub latest_gap_analysis: Option<String>,
@@ -668,6 +716,7 @@ impl BoardStore {
             current_iteration: 0,
             review_rejections: 0,
             active_run_id: None,
+            active_stage: None,
             blocked_reason: None,
             latest_plan: None,
             latest_gap_analysis: None,
@@ -746,6 +795,7 @@ impl BoardStore {
         ticket.column = target;
         ticket.updated_at_ms = ts;
         ticket.active_run_id = None;
+        ticket.active_stage = None;
         ticket.last_heartbeat_ms = None;
         if target != Column::Blocked {
             ticket.blocked_reason = None;
@@ -793,6 +843,10 @@ impl BoardStore {
         }
         ticket.column = target_column;
         ticket.active_run_id = Some(run_id.to_string());
+        ticket.active_stage = Some(match target_column {
+            Column::AgentReview => RunStage::AgentReviewing,
+            _ => RunStage::Planning,
+        });
         ticket.last_heartbeat_ms = Some(ts);
         ticket.started_at_ms.get_or_insert(ts);
         ticket.active_run_started_ms = Some(ts);
@@ -841,6 +895,7 @@ impl BoardStore {
         let summary_title = outcome.summary_title.clone();
         ticket.column = outcome.target_column;
         ticket.active_run_id = None;
+        ticket.active_stage = None;
         ticket.last_heartbeat_ms = None;
         ticket.updated_at_ms = ts;
         ticket.blocked_reason = outcome.blocked_reason;
@@ -885,6 +940,7 @@ impl BoardStore {
         let reason = format!("Agent stalled (no update for >{timeout_secs}s)");
         ticket.column = Column::Blocked;
         ticket.active_run_id = None;
+        ticket.active_stage = None;
         ticket.last_heartbeat_ms = None;
         ticket.updated_at_ms = ts;
         ticket.blocked_reason = Some(reason.clone());
@@ -923,6 +979,26 @@ impl BoardStore {
         let mut guard = self.inner.state.lock().unwrap();
         if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
             if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+            }
+        }
+        drop(guard);
+        self.bump();
+        Ok(())
+    }
+
+    pub fn set_active_stage(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        stage: RunStage,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() == Some(run_id) {
+                ticket.active_stage = Some(stage);
                 ticket.last_heartbeat_ms = Some(ts);
                 ticket.updated_at_ms = ts;
             }

@@ -16,7 +16,9 @@ use crate::ui::detail_panel::{
 };
 use crate::ui::memory_explorer::{render_memory_explorer, MemoryExplorerState};
 use crate::ui::ticket_modal::{
-    render_create_ticket_modal, CreateTicketModalState, SkillCategoryFilter,
+    acceptance_placeholder_for, description_placeholder_for, objective_placeholder_for,
+    render_create_ticket_modal, skill_search_placeholder_for, validate_workspace_input,
+    CreateTicketModalState, SkillCategoryFilter,
 };
 use gpui::{
     actions, div, prelude::*, px, rgb, rgba, size, App, AsyncApp, Context, FocusHandle, Focusable,
@@ -157,6 +159,16 @@ impl KanbanApp {
         cx.notify();
     }
 
+    fn schedule_scrollbar_refresh(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     pub fn open_create_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config_modal = None;
         self.detail_panel = None;
@@ -164,6 +176,7 @@ impl KanbanApp {
         self.create_modal = Some(CreateTicketModalState::new(&self.default_workspace, cx));
         window.focus(&self.focus_handle, cx);
         cx.notify();
+        self.schedule_scrollbar_refresh(cx);
     }
 
     pub fn close_create_modal(&mut self, cx: &mut Context<Self>) {
@@ -192,25 +205,39 @@ impl KanbanApp {
 
     fn sync_coding_language_skill(modal: &mut CreateTicketModalState) {
         let effective = modal.effective_language();
-        // Remove previous auto-managed language best-practice preset(s)
-        modal
-            .skills
-            .retain(|s| !is_language_best_practice_preset(&s.id));
+        let target_bp = if modal.task_type == TaskType::Coding {
+            effective.and_then(default_coding_skill_for_language)
+        } else {
+            None
+        };
+        let target_id = target_bp.as_ref().map(|b| b.id.clone());
+        let already_installed = target_id
+            .as_deref()
+            .is_some_and(|tid| modal.skills.iter().any(|s| s.id == tid));
+
+        // Remove other auto-managed language best-practice presets (keep target if already installed)
+        modal.skills.retain(|s| {
+            !is_language_best_practice_preset(&s.id)
+                || target_id.as_deref() == Some(s.id.as_str())
+        });
         if let Some(pid) = modal.preview_skill_id.as_deref() {
             if !modal.skills.iter().any(|s| s.id == pid) {
                 modal.preview_skill_id = None;
             }
         }
-        if modal.task_type == TaskType::Coding {
-            if let Some(lang) = effective {
-                if let Some(bp) = default_coding_skill_for_language(lang) {
-                    modal.skill_notice = Some(format!(
-                        "Auto-loaded {} preset for {}.",
-                        bp.name,
-                        lang.label()
-                    ));
-                    modal.skills.insert(0, bp);
-                }
+        if let (Some(lang), Some(bp)) = (effective, target_bp) {
+            if already_installed {
+                modal.skill_notice = Some(format!(
+                    "✓ {} already installed (kept, no duplicate).",
+                    bp.name
+                ));
+            } else {
+                modal.skill_notice = Some(format!(
+                    "Auto-loaded {} preset for {}.",
+                    bp.name,
+                    lang.label()
+                ));
+                modal.skills.insert(0, bp);
             }
         }
     }
@@ -223,6 +250,18 @@ impl KanbanApp {
             modal.task_type = task_type;
             modal.skill_category = SkillCategoryFilter::All;
             modal.error = None;
+            modal
+                .objective
+                .update(cx, |i, cx| i.set_placeholder(objective_placeholder_for(task_type), cx));
+            modal.description.update(cx, |i, cx| {
+                i.set_placeholder(description_placeholder_for(task_type), cx)
+            });
+            modal.acceptance_criteria.update(cx, |i, cx| {
+                i.set_placeholder(acceptance_placeholder_for(task_type), cx)
+            });
+            modal.skill_search.update(cx, |i, cx| {
+                i.set_placeholder(skill_search_placeholder_for(task_type), cx)
+            });
             if task_type == TaskType::General {
                 modal.gh_picker_open = false;
                 modal.clone_error = None;
@@ -427,16 +466,33 @@ impl KanbanApp {
     }
 
     pub fn toggle_skill_library(&mut self, cx: &mut Context<Self>) {
+        let mut opened = false;
         if let Some(modal) = self.create_modal.as_mut() {
             modal.library_open = !modal.library_open;
             if modal.library_open {
+                opened = true;
                 let ws_raw = modal.workspace.read(cx).text();
                 let ws_path = PathBuf::from(ws_raw.trim());
                 if ws_path.is_dir() {
                     modal.available_workspace_skills = discover_workspace_skills(&ws_path);
                 }
+                modal.scroll_handle.scroll_to_bottom();
             }
             cx.notify();
+        }
+        if opened {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(modal) = app.create_modal.as_mut() {
+                        modal.scroll_handle.scroll_to_bottom();
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -598,33 +654,10 @@ impl KanbanApp {
             .as_ref()
             .is_some_and(|c| c.repo_url.is_some() && !c.repo_cloned);
 
-        if !will_auto_clone {
-            if !workspace_dir.exists() {
-                if let Some(m) = self.create_modal.as_mut() {
-                    m.error = Some(format!(
-                        "Workspace directory does not exist: {}",
-                        workspace_dir.display()
-                    ));
-                }
-                cx.notify();
-                return;
-            }
-            if !workspace_dir.is_dir() {
-                if let Some(m) = self.create_modal.as_mut() {
-                    m.error = Some(format!(
-                        "Workspace path is not a directory: {}",
-                        workspace_dir.display()
-                    ));
-                }
-                cx.notify();
-                return;
-            }
-        } else if workspace_dir.exists() && !workspace_dir.is_dir() {
+        if let Err(err) = validate_workspace_input(&ws_raw, will_auto_clone) {
             if let Some(m) = self.create_modal.as_mut() {
-                m.error = Some(format!(
-                    "Workspace path is not a directory: {}",
-                    workspace_dir.display()
-                ));
+                m.error = Some(err);
+                m.scroll_handle.scroll_to_bottom();
             }
             cx.notify();
             return;
@@ -649,6 +682,7 @@ impl KanbanApp {
             Err(err) => {
                 if let Some(m) = self.create_modal.as_mut() {
                     m.error = Some(err.to_string());
+                    m.scroll_handle.scroll_to_bottom();
                 }
                 cx.notify();
             }
@@ -713,6 +747,7 @@ impl KanbanApp {
                 match outcome {
                     Ok(draft) => {
                         modal.error = None;
+                        modal.ai_draft_applied = true;
                         if !draft.description.is_empty() {
                             let desc = draft.description;
                             modal
@@ -835,6 +870,7 @@ impl KanbanApp {
         self.detail_panel = Some(DetailPanelState::new(ticket_id, initial_col, cx));
         window.focus(&self.focus_handle, cx);
         cx.notify();
+        self.schedule_scrollbar_refresh(cx);
     }
 
     pub fn close_detail_panel(&mut self, cx: &mut Context<Self>) {
@@ -850,6 +886,7 @@ impl KanbanApp {
         if tab == DetailTab::Memory {
             self.refresh_ticket_memory(cx);
         }
+        self.schedule_scrollbar_refresh(cx);
     }
 
     pub fn set_ticket_memory_scope(&mut self, scope: TicketMemoryScope, cx: &mut Context<Self>) {
@@ -1185,10 +1222,22 @@ impl KanbanApp {
             .unwrap_or_else(|| ticket.workspace_dir.to_string_lossy().to_string());
         let accent = rgb(ticket.column.accent_hex());
 
-        let heartbeat_label = ticket.last_heartbeat_ms.map(|hb| {
-            let elapsed_s = now_ms().saturating_sub(hb) / 1_000;
-            format!("active • {elapsed_s}s ago")
-        });
+        let live_stage_strip = if ticket.active_stage.is_some() || ticket.last_heartbeat_ms.is_some() {
+            let stage_text = ticket
+                .active_stage
+                .map(|s| s.short_label())
+                .unwrap_or("Working");
+            let age_suffix = ticket.last_heartbeat_ms.map(|hb| {
+                let elapsed_s = now_ms().saturating_sub(hb) / 1_000;
+                format!(" • {elapsed_s}s")
+            });
+            Some(format!(
+                "● {stage_text}{}",
+                age_suffix.unwrap_or_default()
+            ))
+        } else {
+            None
+        };
         let coding_badge = ticket.coding_config().map(|c| match c.effective_language() {
             Some(lang) => format!("💻 {}", lang.short_label()),
             None => "💻 Coding".to_string(),
@@ -1217,13 +1266,13 @@ impl KanbanApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_detail_panel(tid_click.clone(), window, cx);
             }))
-            // Top row: ID + Coding badge + live indicator
+            // Top row: ID + Coding badge
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_1()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex()
@@ -1251,20 +1300,25 @@ impl KanbanApp {
                                         .child(badge),
                                 )
                             }),
-                    )
-                    .when_some(heartbeat_label, |this, lbl| {
-                        this.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgba(0x38bdf822))
-                                .text_xs()
-                                .text_color(rgb(0x7dd3fc))
-                                .child(lbl),
-                        )
-                    }),
+                    ),
             )
+            // Dedicated full-width unclipped live execution stage strip
+            .when_some(live_stage_strip, |this, strip| {
+                this.child(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgba(0x38bdf81f))
+                        .border_1()
+                        .border_color(rgba(0x38bdf855))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(0x7dd3fc))
+                        .child(strip),
+                )
+            })
             // Objective
             .child(
                 div()
@@ -1687,15 +1741,15 @@ impl Render for KanbanApp {
                             )
                     })),
             )
-            // Floating '+' Action Button (Lower-Right Corner)
+            // Floating '+ New Ticket' Action Pill (Lower-Right Corner)
             .child(
                 div()
                     .id("fab-create-ticket")
                     .absolute()
                     .right_6()
                     .bottom_6()
-                    .w(px(56.0))
-                    .h(px(56.0))
+                    .h(px(48.0))
+                    .px_4()
                     .rounded_full()
                     .bg(rgb(0x0284c7))
                     .hover(|s| s.bg(rgb(0x0ea5e9)))
@@ -1705,11 +1759,22 @@ impl Render for KanbanApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_2xl()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(0xffffff))
+                    .gap_2()
                     .cursor_pointer()
-                    .child("+")
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child("+"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .child("New Ticket"),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.open_create_modal(window, cx)),

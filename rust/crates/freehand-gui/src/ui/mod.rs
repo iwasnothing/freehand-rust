@@ -3,6 +3,7 @@ pub mod config_modal;
 pub mod detail_panel;
 pub mod markdown;
 pub mod memory_explorer;
+pub mod scrollbar;
 pub mod text_input;
 pub mod ticket_modal;
 
