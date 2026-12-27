@@ -2,12 +2,15 @@ use crate::agent::TicketDraftRequest;
 use crate::memory::{ExplorerScopeFilter, ExplorerTypeFilter};
 use crate::model::{now_ms, BoardSnapshot, BoardStore, Column, NewTicketInput, Ticket};
 use crate::scrum_master::ScrumMasterHandle;
+use crate::skills::{discover_workspace_skills, load_skills_from_path, InstalledSkill};
 use crate::ui::config_modal::{render_config_modal, ConfigModalState};
 use crate::ui::detail_panel::{
     render_detail_panel, DetailPanelState, DetailTab, TicketMemoryScope, TraceFilter,
 };
 use crate::ui::memory_explorer::{render_memory_explorer, MemoryExplorerState};
-use crate::ui::ticket_modal::{render_create_ticket_modal, CreateTicketModalState};
+use crate::ui::ticket_modal::{
+    render_create_ticket_modal, CreateTicketModalState, SkillCategoryFilter,
+};
 use gpui::{
     actions, div, prelude::*, px, rgb, rgba, size, App, AsyncApp, Context, FocusHandle, Focusable,
     Half, KeyBinding, MouseButton, Pixels, Point, Render, WeakEntity, Window,
@@ -181,12 +184,115 @@ impl KanbanApp {
     }
 
     pub fn set_create_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if let Some(modal) = &self.create_modal {
+        if let Some(modal) = self.create_modal.as_mut() {
             let s = path.to_string_lossy().to_string();
             modal
                 .workspace
                 .update(cx, |input, cx| input.set_text(s, cx));
+            modal.available_workspace_skills = discover_workspace_skills(&path);
         }
+        cx.notify();
+    }
+
+    pub fn toggle_skill_library(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.library_open = !modal.library_open;
+            if modal.library_open {
+                let ws_raw = modal.workspace.read(cx).text();
+                let ws_path = PathBuf::from(ws_raw.trim());
+                if ws_path.is_dir() {
+                    modal.available_workspace_skills = discover_workspace_skills(&ws_path);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_skill_category(&mut self, cat: SkillCategoryFilter, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.skill_category = cat;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_catalog_skill(&mut self, skill: InstalledSkill, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            if let Some(pos) = modal.skills.iter().position(|s| s.id == skill.id) {
+                let removed = modal.skills.remove(pos);
+                if modal.preview_skill_id.as_deref() == Some(removed.id.as_str()) {
+                    modal.preview_skill_id = None;
+                }
+            } else {
+                modal.skills.push(skill);
+            }
+            modal.skill_notice = None;
+            cx.notify();
+        }
+    }
+
+    pub fn remove_installed_skill(&mut self, skill_id: &str, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.skills.retain(|s| s.id != skill_id);
+            if modal.preview_skill_id.as_deref() == Some(skill_id) {
+                modal.preview_skill_id = None;
+            }
+            modal.skill_notice = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_preview_skill(&mut self, skill_id: String, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            if modal.preview_skill_id.as_deref() == Some(skill_id.as_str()) {
+                modal.preview_skill_id = None;
+            } else {
+                modal.preview_skill_id = Some(skill_id);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn clear_preview_skill(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.preview_skill_id = None;
+            cx.notify();
+        }
+    }
+
+    pub fn install_skills_from_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        let mut added = 0usize;
+        let mut last_err: Option<String> = None;
+        for path in paths {
+            match load_skills_from_path(&path) {
+                Ok(loaded) => {
+                    for skill in loaded {
+                        if let Some(existing) = modal.skills.iter_mut().find(|s| s.id == skill.id) {
+                            *existing = skill;
+                        } else {
+                            modal.skills.push(skill);
+                        }
+                        added += 1;
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        modal.skill_notice = if let Some(err) = last_err {
+            if added > 0 {
+                Some(format!("Added {added} skill(s); warning: {err}"))
+            } else {
+                Some(err)
+            }
+        } else if added > 0 {
+            Some(format!("Installed {added} local skill(s)."))
+        } else {
+            None
+        };
         cx.notify();
     }
 
@@ -199,6 +305,7 @@ impl KanbanApp {
         let acceptance_criteria = modal.acceptance_criteria.read(cx).text();
         let ws_raw = modal.workspace.read(cx).text();
         let workspace_dir = PathBuf::from(ws_raw.trim());
+        let skills = modal.skills.clone();
 
         if !workspace_dir.exists() {
             modal.error = Some(format!(
@@ -217,12 +324,15 @@ impl KanbanApp {
             return;
         }
 
-        match self.store.create_ticket(NewTicketInput {
-            objective,
-            description,
-            acceptance_criteria,
-            workspace_dir,
-        }) {
+        match self.store.create_ticket_with_skills(
+            NewTicketInput {
+                objective,
+                description,
+                acceptance_criteria,
+                workspace_dir,
+            },
+            skills,
+        ) {
             Ok(_) => {
                 self.create_modal = None;
                 self.scrum.wake();
@@ -252,6 +362,7 @@ impl KanbanApp {
         let existing_acceptance_criteria = modal.acceptance_criteria.read(cx).text();
         let ws_raw = modal.workspace.read(cx).text();
         let workspace_dir = PathBuf::from(ws_raw.trim());
+        let skills = modal.skills.clone();
 
         modal.generating = true;
         modal.error = None;
@@ -264,6 +375,7 @@ impl KanbanApp {
             workspace_dir,
             existing_description,
             existing_acceptance_criteria,
+            skills,
         });
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -589,6 +701,17 @@ impl KanbanApp {
         }
     }
 
+    pub fn toggle_detail_skill(&mut self, skill_id: String, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            if panel.expanded_skill_id.as_deref() == Some(skill_id.as_str()) {
+                panel.expanded_skill_id = None;
+            } else {
+                panel.expanded_skill_id = Some(skill_id);
+            }
+            cx.notify();
+        }
+    }
+
     pub fn toggle_plan_expanded(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = self.detail_panel.as_mut() {
             panel.plan_expanded = !panel.plan_expanded;
@@ -866,9 +989,14 @@ impl KanbanApp {
                             .child(format!("📁 {}", truncate_label(&ws_name, 18))),
                     )
                     .child(div().flex_shrink_0().child(format!(
-                        "i{} • {}t{}{}",
+                        "i{} • {}t{}{}{}",
                         ticket.current_iteration,
                         ticket.trace.len(),
+                        if ticket.skills.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" • ⚡{}", ticket.skills.len())
+                        },
                         if ticket.comments.is_empty() {
                             String::new()
                         } else {

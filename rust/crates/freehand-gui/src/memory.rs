@@ -1798,6 +1798,7 @@ mod tests {
             active_run_started_ms: None,
             last_model_id: None,
             usage: crate::model::TicketUsage::default(),
+            skills: Vec::new(),
             trace: Vec::new(),
             comments: Vec::new(),
             chat_history: Vec::new(),

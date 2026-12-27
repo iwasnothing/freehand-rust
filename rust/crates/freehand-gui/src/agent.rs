@@ -3,6 +3,7 @@ use crate::model::{
     now_ms, ArtifactChange, ArtifactKind, BoardStore, ChatRole, Column, KanbanConfig, ReviewResult,
     RunOutcome, Ticket, TraceKind,
 };
+use crate::skills::InstalledSkill;
 use freehand_adapters::NormalizedResponse;
 use freehand_core::{pricing, TokenRates, UsageCounts};
 use serde::{Deserialize, Serialize};
@@ -283,6 +284,48 @@ fn format_recent_trace_block(ticket: &Ticket) -> String {
         .join("\n")
 }
 
+const MAX_SINGLE_SKILL_PROMPT_BYTES: usize = 16_000;
+
+fn format_installed_skills_block(skills: &[InstalledSkill]) -> String {
+    if skills.is_empty() {
+        return "None".to_string();
+    }
+    skills
+        .iter()
+        .map(|s| {
+            let mut header = format!(
+                "### Skill: {} [{} • {}]",
+                s.name,
+                s.category,
+                s.source.badge_label()
+            );
+            if let Some(p) = s.source.path() {
+                header.push_str(&format!("\nSource Path: {}", p.display()));
+            }
+            if !s.resource_files.is_empty() {
+                header.push_str(&format!(
+                    "\nCompanion Resource Files (inside Source Path): {}",
+                    s.resource_files.join(", ")
+                ));
+            }
+            let body = truncate_utf8(s.content.trim(), MAX_SINGLE_SKILL_PROMPT_BYTES);
+            format!("{header}\n\n{body}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
+}
+
+fn format_installed_skills_summary(skills: &[InstalledSkill]) -> String {
+    if skills.is_empty() {
+        return "None".to_string();
+    }
+    skills
+        .iter()
+        .map(|s| format!("- **{}** ({}): {}", s.name, s.category, s.description))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 async fn run_bash_async(cwd: PathBuf, cmd: String, timeout_s: i64, out_file: PathBuf) -> String {
     match tokio::task::spawn_blocking(move || {
         freehand_engine::run_bash(&cwd, &cmd, timeout_s, &out_file)
@@ -465,6 +508,24 @@ pub async fn run_execution_agent(
     let mut prior_gap = initial_ticket.latest_gap_analysis.clone();
     let comments_block = format_comments_block(&initial_ticket);
     let chat_block = format_chat_context_block(&initial_ticket);
+    let skills_block = format_installed_skills_block(&initial_ticket.skills);
+    let skills_summary = format_installed_skills_summary(&initial_ticket.skills);
+
+    if !initial_ticket.skills.is_empty() {
+        let names: Vec<&str> = initial_ticket
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        let _ = store.append_trace(
+            &ticket_id,
+            Some(&run_id),
+            0,
+            TraceKind::System,
+            format!("Loaded {} installed skill(s)", initial_ticket.skills.len()),
+            format!("Active skills: {}\n\n{skills_summary}", names.join(", ")),
+        );
+    }
 
     // --- PRE-PLAN LONG-TERM MEMORY RECALL (global + workspace + ticket) ---
     let recalled = store
@@ -492,7 +553,7 @@ pub async fn run_execution_agent(
         // --- PHASE 1: PLAN ---
         let plan_instructions = "You are a senior software engineering planning agent. \
             Produce a concise, concrete numbered execution plan to satisfy the objective and every acceptance criterion. \
-            Follow any recalled long-term memory lessons and workspace conventions. \
+            Strictly follow all Installed Agent Skills, recalled long-term memory lessons, and workspace conventions. \
             If a prior gap analysis or human review comments are provided, explicitly address every single gap.";
         let plan_prompt = format!(
             "Ticket: {id}\n\
@@ -500,6 +561,7 @@ pub async fn run_execution_agent(
              Objective:\n{obj}\n\n\
              Task Description:\n{desc}\n\n\
              Acceptance Criteria:\n{ac}\n\n\
+             Installed Agent Skills:\n{skills}\n\n\
              Long-Term Memory Recall:\n{mem}\n\n\
              Human / Review Comments:\n{comments}\n\n\
              Recent Ticket Chat:\n{chat}\n\n\
@@ -515,6 +577,7 @@ pub async fn run_execution_agent(
                 &initial_ticket.description
             },
             ac = initial_ticket.acceptance_criteria,
+            skills = skills_block,
             mem = memory_block,
             comments = comments_block,
             chat = chat_block,
@@ -603,6 +666,7 @@ pub async fn run_execution_agent(
              Objective: {obj}\n\
              Task Description: {desc}\n\
              Acceptance Criteria:\n{ac}\n\n\
+             Installed Agent Skills (follow strictly; if a skill lists a Source Path and companion resource files, you may read/run them via bash):\n{skills}\n\n\
              Long-Term Memory Recall:\n{mem}\n\n\
              Human / Review Comments:\n{comments}\n\n\
              Recent Ticket Chat:\n{chat}\n\n\
@@ -612,6 +676,7 @@ pub async fn run_execution_agent(
             obj = initial_ticket.objective,
             desc = initial_ticket.description,
             ac = initial_ticket.acceptance_criteria,
+            skills = skills_block,
             mem = memory_block,
             comments = comments_block,
             chat = chat_block,
@@ -756,13 +821,14 @@ pub async fn run_execution_agent(
             return;
         }
         let review_instructions = "You are a strict engineering self-reviewer. \
-            Evaluate whether the work performed satisfies the objective and ALL acceptance criteria. \
+            Evaluate whether the work performed satisfies the objective, ALL acceptance criteria, and any Installed Agent Skills. \
             Respond with ONLY a JSON object: {\"passed\": true|false, \"summary\": \"...\", \"gap_analysis\": \"...\"}. \
             If anything is missing, untested, or incorrect, set \"passed\": false and provide a concrete, actionable \"gap_analysis\".";
         let review_prompt = format!(
             "Objective:\n{obj}\n\n\
              Task Description:\n{desc}\n\n\
              Acceptance Criteria:\n{ac}\n\n\
+             Installed Agent Skills:\n{skills}\n\n\
              Human / Review Comments:\n{comments}\n\n\
              Plan Executed:\n{plan}\n\n\
              Execution Log:\n{log}\n\n\
@@ -771,6 +837,7 @@ pub async fn run_execution_agent(
             obj = initial_ticket.objective,
             desc = initial_ticket.description,
             ac = initial_ticket.acceptance_criteria,
+            skills = skills_summary,
             comments = comments_block,
             plan = plan_text,
             log = exec_log_lines.join("\n"),
@@ -961,6 +1028,7 @@ pub async fn run_review_agent(
          Objective:\n{obj}\n\n\
          Task Description:\n{desc}\n\n\
          Acceptance Criteria:\n{ac}\n\n\
+         Installed Agent Skills:\n{skills}\n\n\
          Long-Term Memory Recall (Global Standards & Ticket History):\n{mem}\n\n\
          Human / Prior Comments:\n{comments}\n\n\
          Latest Execution Plan:\n{plan}\n\n\
@@ -971,6 +1039,7 @@ pub async fn run_review_agent(
         obj = ticket.objective,
         desc = ticket.description,
         ac = ticket.acceptance_criteria,
+        skills = format_installed_skills_summary(&ticket.skills),
         mem = memory_block,
         comments = format_comments_block(&ticket),
         plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
@@ -1215,6 +1284,7 @@ pub async fn run_chat_turn(store: BoardStore, client: Arc<dyn LlmClient>, ticket
          Objective: {obj}\n\
          Description: {desc}\n\
          Acceptance Criteria:\n{ac}\n\
+         Installed Agent Skills:\n{skills}\n\
          Blocked Reason: {blocked}\n\
          Latest Plan:\n{plan}\n\
          Task Completion Summary:\n{completion}\n\
@@ -1235,6 +1305,7 @@ pub async fn run_chat_turn(store: BoardStore, client: Arc<dyn LlmClient>, ticket
             &ticket.description
         },
         ac = ticket.acceptance_criteria,
+        skills = format_installed_skills_summary(&ticket.skills),
         blocked = ticket.blocked_reason.as_deref().unwrap_or("None"),
         plan = ticket.latest_plan.as_deref().unwrap_or("(none)"),
         completion = ticket.completion_summary.as_deref().unwrap_or("(none)"),
@@ -1685,6 +1756,7 @@ pub struct TicketDraftRequest {
     pub workspace_dir: PathBuf,
     pub existing_description: String,
     pub existing_acceptance_criteria: String,
+    pub skills: Vec<InstalledSkill>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1820,6 +1892,7 @@ pub async fn generate_ticket_draft(
         "Objective:\n{obj}\n\n\
          Workspace Path: {ws}\n\
          Workspace Top-Level Entries:\n{listing}\n\n\
+         Installed Agent Skills (align the description and acceptance criteria with these skills):\n{skills}\n\n\
          Known Workspace / Global Conventions:\n{lessons}\n\n\
          Existing Draft Description (refine if provided):\n{desc}\n\n\
          Existing Draft Acceptance Criteria (refine if provided):\n{ac}\n\n\
@@ -1827,6 +1900,7 @@ pub async fn generate_ticket_draft(
         obj = objective,
         ws = req.workspace_dir.display(),
         listing = workspace_listing,
+        skills = format_installed_skills_summary(&req.skills),
         lessons = memory_lessons,
         desc = if req.existing_description.trim().is_empty() {
             "(none)"

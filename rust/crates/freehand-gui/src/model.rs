@@ -1,4 +1,5 @@
 use crate::memory::{ticket_group, MemoryStore};
+use crate::skills::InstalledSkill;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write;
@@ -250,6 +251,8 @@ pub struct Ticket {
     pub last_model_id: Option<String>,
     #[serde(default)]
     pub usage: TicketUsage,
+    #[serde(default)]
+    pub skills: Vec<InstalledSkill>,
     #[serde(default)]
     pub trace: Vec<TraceEntry>,
     #[serde(default)]
@@ -548,6 +551,14 @@ impl BoardStore {
     }
 
     pub fn create_ticket(&self, input: NewTicketInput) -> Result<Ticket> {
+        self.create_ticket_with_skills(input, Vec::new())
+    }
+
+    pub fn create_ticket_with_skills(
+        &self,
+        input: NewTicketInput,
+        skills: Vec<InstalledSkill>,
+    ) -> Result<Ticket> {
         let objective = input.objective.trim().to_string();
         let description = input.description.trim().to_string();
         let acceptance_criteria = input.acceptance_criteria.trim().to_string();
@@ -560,6 +571,17 @@ impl BoardStore {
         if input.workspace_dir.as_os_str().is_empty() {
             return Err(GuiError::Invalid("Workspace folder is required".into()));
         }
+
+        let created_detail = if skills.is_empty() {
+            "Added to To-Do queue.".to_string()
+        } else {
+            let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+            format!(
+                "Added to To-Do queue with {} skill(s): {}",
+                skills.len(),
+                names.join(", ")
+            )
+        };
 
         let ts = now_ms();
         let mut guard = self.inner.state.lock().unwrap();
@@ -590,12 +612,13 @@ impl BoardStore {
             active_run_started_ms: None,
             last_model_id: None,
             usage: TicketUsage::default(),
+            skills,
             trace: vec![TraceEntry {
                 timestamp_ms: ts,
                 iteration: 0,
                 kind: TraceKind::StatusChange,
                 title: "Ticket created".into(),
-                detail: "Added to To-Do queue.".into(),
+                detail: created_detail,
             }],
             comments: Vec::new(),
             chat_history: Vec::new(),

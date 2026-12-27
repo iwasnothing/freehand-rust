@@ -100,6 +100,7 @@ pub struct DetailPanelState {
     pub brief_expanded: bool,
     pub plan_expanded: bool,
     pub gap_expanded: bool,
+    pub expanded_skill_id: Option<String>,
     pub expanded_traces: HashSet<usize>,
     pub expanded_chat_tools: HashSet<String>,
     pub trace_filter: TraceFilter,
@@ -146,6 +147,7 @@ impl DetailPanelState {
             brief_expanded: matches!(initial_column, Column::ToDo | Column::HumanReview),
             plan_expanded: false,
             gap_expanded: false,
+            expanded_skill_id: None,
             expanded_traces: HashSet::new(),
             expanded_chat_tools: HashSet::new(),
             trace_filter: TraceFilter::All,
@@ -855,7 +857,119 @@ fn render_overview_tab(
                     .into_any_element()
             },
         ))
-        // 3. Collapsible Latest Execution Plan
+        // 3. Installed Skills (click any chip to inspect rendered Markdown instructions)
+        .when(!ticket.skills.is_empty(), |this| {
+            let expanded_skill = panel
+                .expanded_skill_id
+                .as_deref()
+                .and_then(|sid| ticket.skills.iter().find(|s| s.id == sid))
+                .cloned();
+            this.child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(0x1e293b))
+                    .border_1()
+                    .border_color(rgb(0x334155))
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xc4b5fd))
+                                    .child(format!("Installed Agent Skills ({})", ticket.skills.len())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x64748b))
+                                    .child("Click a skill to inspect instructions"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(ticket.skills.iter().enumerate().map(|(ix, skill)| {
+                                let sid = skill.id.clone();
+                                let active = panel.expanded_skill_id.as_deref()
+                                    == Some(skill.id.as_str());
+                                let (bg, border, fg) =
+                                    crate::ui::ticket_modal::skill_source_colors(&skill.source);
+                                div()
+                                    .id(("detail-skill-chip", ix))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(if active { rgb(0xf8fafc) } else { border })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(format!(
+                                        "{} {} ({})",
+                                        skill.source.icon(),
+                                        skill.name,
+                                        skill.source.badge_label()
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, _, _, cx| {
+                                            cx.stop_propagation();
+                                            app.toggle_detail_skill(sid.clone(), cx);
+                                        }),
+                                    )
+                            })),
+                    )
+                    .when_some(expanded_skill, |d, skill| {
+                        d.child(
+                            div()
+                                .p_3()
+                                .rounded_md()
+                                .bg(rgb(0x0f172a))
+                                .border_1()
+                                .border_color(rgb(0x334155))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .when_some(
+                                    skill.source.path().map(|p| p.display().to_string()),
+                                    |b, p| {
+                                        b.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x64748b))
+                                                .child(format!("Source: {p}")),
+                                        )
+                                    },
+                                )
+                                .when(!skill.resource_files.is_empty(), |b| {
+                                    b.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x7dd3fc))
+                                            .child(format!(
+                                                "Companion files: {}",
+                                                skill.resource_files.join(", ")
+                                            )),
+                                    )
+                                })
+                                .child(render_markdown(&skill.content)),
+                        )
+                    }),
+            )
+        })
+        // 4. Collapsible Latest Execution Plan
         .when_some(ticket.latest_plan.as_ref(), |this, plan| {
             let steps = count_plan_steps(plan);
             let badge = if steps > 0 {

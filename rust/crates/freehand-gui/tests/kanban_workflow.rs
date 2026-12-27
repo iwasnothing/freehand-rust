@@ -1254,6 +1254,7 @@ async fn scrum_master_generates_ticket_draft_with_workspace_context() {
         workspace_dir: ws.clone(),
         existing_description: String::new(),
         existing_acceptance_criteria: String::new(),
+        skills: Vec::new(),
     });
     let draft = tokio::time::timeout(Duration::from_secs(5), rx)
         .await
@@ -1435,5 +1436,109 @@ async fn artifacts_telemetry_and_memory_status_deduplication_work_end_to_end() {
         "expected exactly 1 'Moved to Done' status_change, got {status_titles:?}"
     );
 }
+
+#[tokio::test]
+async fn installed_skills_persist_and_inject_into_agent_and_draft_prompts() {
+    use freehand_gui::agent::TicketDraftRequest;
+    use freehand_gui::skills::{load_skills_from_path, preset_skills};
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Create a local skill folder with SKILL.md + companion script
+    let local_skill_dir = tmp.path().join("my-local-skill");
+    std::fs::create_dir_all(local_skill_dir.join("scripts")).unwrap();
+    std::fs::write(
+        local_skill_dir.join("SKILL.md"),
+        "---\nname: custom-csv-rules\ndescription: Strict RFC-4180 CSV formatting\n---\n# Custom CSV Rules\nAlways quote headers and verify UTF-8.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        local_skill_dir.join("scripts/validate.sh"),
+        "#!/bin/sh\necho valid\n",
+    )
+    .unwrap();
+
+    let mut installed = vec![preset_skills().into_iter().next().unwrap()];
+    installed.extend(load_skills_from_path(&local_skill_dir).unwrap());
+    assert_eq!(installed.len(), 2);
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+
+    // Verify AI draft generation includes installed skills in prompt
+    let draft_llm = ScriptedLlm::new(vec![text_response(
+        r#"{"description": "Build CSV exporter following custom-csv-rules.", "acceptance_criteria": "- Headers are quoted\n- UTF-8 verified"}"#,
+    )]);
+    let (sm_draft, handle_draft) = ScrumMaster::new(store.clone(), draft_llm.clone());
+    let sm_draft_task =
+        tokio::spawn(sm_draft.with_scan_interval(Duration::from_secs(60)).run_loop());
+    let rx = handle_draft.generate_ticket_draft(TicketDraftRequest {
+        objective: "Build CSV exporter".into(),
+        workspace_dir: ws.clone(),
+        existing_description: String::new(),
+        existing_acceptance_criteria: String::new(),
+        skills: installed.clone(),
+    });
+    let _draft = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let draft_prompts = draft_llm.recorded_prompts();
+    assert!(draft_prompts[0].contains("custom-csv-rules"));
+    handle_draft.shutdown();
+    let _ = sm_draft_task.await;
+
+    // Create ticket with installed skills and verify persistence across reload
+    let ticket = store
+        .create_ticket_with_skills(
+            NewTicketInput {
+                objective: "Build CSV exporter".into(),
+                description: "Export CSV safely".into(),
+                acceptance_criteria: "- CSV created".into(),
+                workspace_dir: ws.clone(),
+            },
+            installed.clone(),
+        )
+        .unwrap();
+    assert_eq!(ticket.skills.len(), 2);
+
+    let reopened = BoardStore::open(tmp.path()).unwrap();
+    let reloaded = reopened.get_ticket(&ticket.id).unwrap();
+    assert_eq!(reloaded.skills, installed);
+
+    // Run ticket through Plan -> Execute -> Self-Review -> Independent Review
+    let run_llm = ScriptedLlm::new(vec![
+        text_response("1. Implement CSV exporter"),
+        text_response("Created CSV exporter following custom-csv-rules."),
+        text_response(r#"{"passed": true, "summary": "Self-review ok", "gap_analysis": ""}"#),
+        text_response(r#"{"passed": true, "summary": "Review ok", "gap_analysis": ""}"#),
+    ]);
+    let (sm, handle) = ScrumMaster::new(reopened.clone(), run_llm.clone());
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+    wait_for_column(&reopened, &ticket.id, Column::HumanReview, Duration::from_secs(5)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let prompts = run_llm.recorded_prompts();
+    assert!(prompts.len() >= 4);
+    // Plan prompt includes full skill content
+    assert!(prompts[0].contains("Always quote headers and verify UTF-8."));
+    // Execute prompt includes full skill content + companion script path
+    assert!(prompts[1].contains("Always quote headers and verify UTF-8."));
+    assert!(prompts[1].contains("scripts/validate.sh"));
+    // Self-review and independent review prompts include skill summary
+    assert!(prompts[2].contains("custom-csv-rules"));
+    assert!(prompts[3].contains("custom-csv-rules"));
+
+    // Execution trace logged the loaded skills
+    let done_ticket = reopened.get_ticket(&ticket.id).unwrap();
+    assert!(done_ticket
+        .trace
+        .iter()
+        .any(|t| t.title.contains("Loaded 2 installed skill(s)")));
+}
+
 
 
