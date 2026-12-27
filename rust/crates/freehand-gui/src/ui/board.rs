@@ -15,6 +15,7 @@ use crate::ui::detail_panel::{
     render_detail_panel, DetailPanelState, DetailTab, TicketMemoryScope, TraceFilter,
 };
 use crate::ui::memory_explorer::{render_memory_explorer, MemoryExplorerState};
+use crate::ui::scrollbar::scroll_by_page;
 use crate::ui::ticket_modal::{
     acceptance_placeholder_for, description_placeholder_for, objective_placeholder_for,
     render_create_ticket_modal, skill_search_placeholder_for, validate_workspace_input,
@@ -28,10 +29,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 
-actions!(kanban_board, [CloseOverlay]);
+actions!(
+    kanban_board,
+    [CloseOverlay, ScrollOverlayPageUp, ScrollOverlayPageDown]
+);
 
 pub fn bind_board_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", CloseOverlay, None)]);
+    cx.bind_keys([
+        KeyBinding::new("escape", CloseOverlay, None),
+        KeyBinding::new("pageup", ScrollOverlayPageUp, None),
+        KeyBinding::new("pagedown", ScrollOverlayPageDown, None),
+    ]);
 }
 
 #[derive(Clone)]
@@ -194,6 +202,25 @@ impl KanbanApp {
             self.config_modal = None;
             self.detail_panel = None;
             self.memory_explorer = None;
+            cx.notify();
+        }
+    }
+
+    pub fn scroll_active_overlay_page(&mut self, direction: f32, cx: &mut Context<Self>) {
+        let changed = if let Some(modal) = self.create_modal.as_ref() {
+            scroll_by_page(&modal.scroll_handle, direction)
+        } else if let Some(panel) = self.detail_panel.as_ref() {
+            let handle = match panel.active_tab {
+                DetailTab::Overview => &panel.overview_scroll,
+                DetailTab::Trace => &panel.trace_scroll,
+                DetailTab::Memory => &panel.memory_scroll,
+                DetailTab::Chat => &panel.chat_scroll,
+            };
+            scroll_by_page(handle, direction)
+        } else {
+            false
+        };
+        if changed {
             cx.notify();
         }
     }
@@ -482,15 +509,17 @@ impl KanbanApp {
         }
         if opened {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let _ = this.update(cx, |app, cx| {
-                    if let Some(modal) = app.create_modal.as_mut() {
-                        modal.scroll_handle.scroll_to_bottom();
-                    }
-                    cx.notify();
-                });
+                for delay_ms in [16u64, 48u64] {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay_ms))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(modal) = app.create_modal.as_mut() {
+                            modal.scroll_handle.scroll_to_bottom();
+                        }
+                        cx.notify();
+                    });
+                }
             })
             .detach();
         }
@@ -1422,29 +1451,34 @@ impl KanbanApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
+                            .truncate()
                             .child(format!("📁 {}", truncate_label(&ws_name, 18))),
                     )
-                    .child(div().flex_shrink_0().child(format!(
-                        "i{} • {}t{}{}{}",
-                        ticket.current_iteration,
-                        ticket.trace.len(),
-                        if ticket.skills.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" • ⚡{}", ticket.skills.len())
-                        },
-                        if ticket.comments.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" • 📝{}", ticket.comments.len())
-                        },
-                        if ticket.chat_history.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" • 💬{}", ticket.chat_history.len())
-                        }
-                    ))),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child(format!(
+                                "i{} • {}t{}{}{}",
+                                ticket.current_iteration,
+                                ticket.trace.len(),
+                                if ticket.skills.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" • ⚡{}", ticket.skills.len())
+                                },
+                                if ticket.comments.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" • 📝{}", ticket.comments.len())
+                                },
+                                if ticket.chat_history.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" • 💬{}", ticket.chat_history.len())
+                                }
+                            )),
+                    ),
             )
     }
 }
@@ -1474,6 +1508,12 @@ impl Render for KanbanApp {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
                 this.close_active_overlay(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollOverlayPageUp, _, cx| {
+                this.scroll_active_overlay_page(-1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollOverlayPageDown, _, cx| {
+                this.scroll_active_overlay_page(1.0, cx);
             }))
             .bg(rgb(0x020617))
             .text_color(rgb(0xf8fafc))

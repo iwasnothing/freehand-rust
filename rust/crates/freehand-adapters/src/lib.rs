@@ -31,6 +31,21 @@ pub struct NormalizedUsage {
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub reported_cost_micros: Option<u64>,
+}
+
+/// Parses an API-reported USD cost (`usage.cost` or `usage.total_cost`, e.g. from OpenRouter)
+/// into integer micro-dollars (`1_000_000` micros = `$1.00`).
+pub fn parse_reported_cost_micros(usage: &Value) -> Option<u64> {
+    let usd = usage
+        .get("cost")
+        .and_then(Value::as_f64)
+        .or_else(|| usage.get("total_cost").and_then(Value::as_f64))?;
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    Some((usd * 1_000_000.0).round() as u64)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +365,7 @@ pub mod providers {
                                     ["reasoning_tokens"]
                                     .as_u64()
                                     .unwrap_or(0),
+                                reported_cost_micros: parse_reported_cost_micros(usage),
                             },
                         });
                     }
@@ -390,6 +406,7 @@ pub mod providers {
                 cache_write_tokens: cache_create,
                 output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
                 reasoning_tokens: 0,
+                reported_cost_micros: parse_reported_cost_micros(u),
             },
         })
     }
@@ -492,6 +509,7 @@ pub mod providers {
                 cache_write_tokens: 0,
                 output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
                 reasoning_tokens,
+                reported_cost_micros: parse_reported_cost_micros(u),
             },
         })
     }
@@ -751,3 +769,24 @@ pub mod html_preview {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openrouter_and_proxy_reported_cost_micros() {
+        let u1 = serde_json::json!({"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.001234});
+        assert_eq!(parse_reported_cost_micros(&u1), Some(1234));
+
+        let u2 = serde_json::json!({"total_cost": 0.0215});
+        assert_eq!(parse_reported_cost_micros(&u2), Some(21500));
+
+        let u3 = serde_json::json!({"prompt_tokens": 100});
+        assert_eq!(parse_reported_cost_micros(&u3), None);
+
+        let u4 = serde_json::json!({"cost": -0.5});
+        assert_eq!(parse_reported_cost_micros(&u4), None);
+    }
+}
+

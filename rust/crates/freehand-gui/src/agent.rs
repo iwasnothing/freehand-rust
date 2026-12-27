@@ -514,13 +514,15 @@ fn record_response_usage(
         cache_write_tokens: resp.usage.cache_write_tokens,
         output_tokens: resp.usage.output_tokens,
     };
-    let rates = lookup_model_rates(model);
-    let (cost_usd, known) = pricing::compute_cost(rates.as_ref(), &counts);
-    let cost_micros = if known {
-        Some((cost_usd * 1_000_000.0).round().max(0.0) as u64)
-    } else {
-        None
-    };
+    let cost_micros = resp.usage.reported_cost_micros.or_else(|| {
+        let rates = lookup_model_rates(model);
+        let (cost_usd, known) = pricing::compute_cost(rates.as_ref(), &counts);
+        if known {
+            Some((cost_usd * 1_000_000.0).round().max(0.0) as u64)
+        } else {
+            None
+        }
+    });
     let _ = store.record_llm_usage(ticket_id, model, &resp.usage, cost_micros);
 }
 

@@ -1085,19 +1085,26 @@ impl Render for TextInput {
             let fixed_h = px(lines as f32 * LINE_HEIGHT_PX + 16.0);
             let scroll_handle = self.scroll_handle.clone();
             let sb = render_vertical_scrollbar("text-input-sb", &scroll_handle, cx);
-            outer.h(fixed_h).relative().child(
-                div()
-                    .id("text-input-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll_handle)
-                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
-                    .pl_3()
-                    .pr_4()
-                    .py_2()
-                    .child(MultiLineTextElement { input: cx.entity() }),
-            )
-            .child(sb)
+            outer
+                .h(fixed_h)
+                .relative()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("text-input-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll_handle)
+                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                        .pl_3()
+                        .pr_4()
+                        .py_2()
+                        .child(MultiLineTextElement { input: cx.entity() }),
+                )
+                .child(sb)
         } else {
             outer.child(
                 div()

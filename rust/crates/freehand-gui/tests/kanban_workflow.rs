@@ -20,6 +20,7 @@ fn empty_usage() -> NormalizedUsage {
         cache_write_tokens: 0,
         output_tokens: 0,
         reasoning_tokens: 0,
+        reported_cost_micros: None,
     }
 }
 
@@ -412,7 +413,7 @@ async fn scrum_master_stall_watchdog_moves_hung_agent_to_blocked() {
     // LLM sleeps for 30s -> exceeds 1s stall timeout
     let llm = ScriptedLlm::with_delay(vec![text_response("too late")], Duration::from_secs(30));
 
-    let (mut sm, _handle) = ScrumMaster::new(store.clone(), llm);
+    let (mut sm, _handle) = ScrumMaster::new(store.clone(), llm.clone());
     // Tick 1: dispatches ticket to InProgress
     sm.tick().await;
     assert_eq!(
@@ -420,7 +421,19 @@ async fn scrum_master_stall_watchdog_moves_hung_agent_to_blocked() {
         Column::InProgress
     );
 
-    // Force heartbeat 10s into the past so watchdog fires immediately on next tick
+    // Wait until the spawned worker has finished its pre-LLM stage/trace writes and entered
+    // `ScriptedLlm::invoke` (where it sleeps for 30s), so it cannot race and overwrite the
+    // backdated heartbeat right before the watchdog tick.
+    let enter_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while llm.recorded_prompts().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < enter_deadline,
+            "timed out waiting for hung worker to enter LLM call"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Force heartbeat into the past so watchdog fires immediately on next tick
     store.force_heartbeat_ms(&ticket.id, 1);
     sm.tick().await;
 
@@ -1308,6 +1321,7 @@ async fn artifacts_telemetry_and_memory_status_deduplication_work_end_to_end() {
             cache_write_tokens: 0,
             output_tokens: out,
             reasoning_tokens: 0,
+            reported_cost_micros: None,
         };
         resp
     };
@@ -1616,7 +1630,9 @@ async fn coding_ticket_auto_clones_repo_loads_language_skill_and_enforces_test_g
                 language: ProgrammingLanguage::Auto,
                 detected_language: None,
                 run_all_tests: true,
-                test_command: Some("python3 -m unittest discover".into()),
+                // `-B` prevents Python's 1-second `.pyc` (mtime, size) cache collision when
+                // Iter 2 replaces `a - b` with `a + b` (same byte length) within the same second.
+                test_command: Some("python3 -B -m unittest discover".into()),
                 repo_cloned: false,
             }),
             Vec::new(),
@@ -1905,6 +1921,68 @@ async fn coding_ticket_tracks_active_stage_and_excludes_gitignored_cargo_lock_fr
         !artifact_paths.contains(&"Cargo.lock"),
         "gitignored Cargo.lock must be excluded from Files Changed artifacts, got {artifact_paths:?}"
     );
+}
+
+#[tokio::test]
+async fn provider_reported_cost_sets_cost_known_for_unlisted_models() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.model_id = "qwen/qwen4-35b-a3b".into();
+    store.update_config(cfg).unwrap();
+
+    let ticket = store
+        .create_ticket(NewTicketInput {
+            objective: "Verify provider-reported cost".into(),
+            description: "Simple general task".into(),
+            acceptance_criteria: "- Done".into(),
+            workspace_dir: ws,
+        })
+        .unwrap();
+
+    let with_reported_cost = |mut resp: NormalizedResponse, inp: u64, out: u64, micros: u64| {
+        resp.model = "qwen/qwen4-35b-a3b".into();
+        resp.usage = NormalizedUsage {
+            input_tokens: inp,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: out,
+            reasoning_tokens: 0,
+            reported_cost_micros: Some(micros),
+        };
+        resp
+    };
+
+    let llm = ScriptedLlm::new(vec![
+        with_reported_cost(text_response("1. Do task"), 500, 100, 1_500),
+        with_reported_cost(text_response("Completed task."), 600, 120, 2_000),
+        with_reported_cost(
+            text_response(r#"{"passed": true, "summary": "Self ok", "gap_analysis": ""}"#),
+            400,
+            80,
+            1_000,
+        ),
+        with_reported_cost(
+            text_response(r#"{"passed": true, "summary": "Review ok", "gap_analysis": ""}"#),
+            450,
+            90,
+            1_250,
+        ),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+    wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(5)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let loaded = store.get_ticket(&ticket.id).unwrap();
+    assert!(loaded.usage.cost_known, "expected cost_known from provider-reported usage.cost");
+    assert_eq!(loaded.usage.estimated_cost_micros, 1_500 + 2_000 + 1_000 + 1_250);
+    assert_eq!(loaded.usage.llm_calls, 4);
 }
 
 
