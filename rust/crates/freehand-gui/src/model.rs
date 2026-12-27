@@ -2,6 +2,10 @@ use crate::coding::{
     CodingTicketConfig, ProgrammingLanguage, TaskType, TestEvaluationResult,
 };
 use crate::memory::{ticket_group, MemoryStore};
+use crate::research::{
+    DecisionModelMode, ResearchQualityScores, ResearchRunMetrics, ResearchTicketConfig,
+    DEFAULT_GEMINI_DECISION_MODEL,
+};
 use crate::skills::InstalledSkill;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -102,6 +106,7 @@ pub enum TraceKind {
     ToolCall,
     ToolOutput,
     TestRun,
+    SagSearch,
     SelfReview,
     AgentReview,
     GapAnalysis,
@@ -119,6 +124,7 @@ impl TraceKind {
             TraceKind::ToolCall => "BASH",
             TraceKind::ToolOutput => "OUTPUT",
             TraceKind::TestRun => "TESTS",
+            TraceKind::SagSearch => "SAG2",
             TraceKind::SelfReview => "SELF-REVIEW",
             TraceKind::AgentReview => "AGENT-REVIEW",
             TraceKind::GapAnalysis => "GAP ANALYSIS",
@@ -136,6 +142,7 @@ impl TraceKind {
             TraceKind::ToolCall => 0x2dd4bf,
             TraceKind::ToolOutput => 0x475569,
             TraceKind::TestRun => 0x10b981,
+            TraceKind::SagSearch => 0xa855f7,
             TraceKind::SelfReview => 0xa78bfa,
             TraceKind::AgentReview => 0xc084fc,
             TraceKind::GapAnalysis => 0xf59e0b,
@@ -226,8 +233,11 @@ pub struct ReviewResult {
 #[serde(rename_all = "snake_case")]
 pub enum RunStage {
     Cloning,
+    Ingesting,
     Planning,
     Executing,
+    Retrieving,
+    Drafting,
     Testing,
     SelfReviewing,
     AgentReviewing,
@@ -237,8 +247,11 @@ impl RunStage {
     pub fn label(self) -> &'static str {
         match self {
             RunStage::Cloning => "Cloning Repo",
+            RunStage::Ingesting => "Ingesting Docs",
             RunStage::Planning => "Planning",
             RunStage::Executing => "Executing",
+            RunStage::Retrieving => "SAG2 Retrieval",
+            RunStage::Drafting => "Writing Report",
             RunStage::Testing => "Running Tests",
             RunStage::SelfReviewing => "Self-Review",
             RunStage::AgentReviewing => "Agent Review",
@@ -248,8 +261,11 @@ impl RunStage {
     pub fn short_label(self) -> &'static str {
         match self {
             RunStage::Cloning => "Cloning",
+            RunStage::Ingesting => "Ingesting",
             RunStage::Planning => "Planning",
             RunStage::Executing => "Executing",
+            RunStage::Retrieving => "Retrieving",
+            RunStage::Drafting => "Writing",
             RunStage::Testing => "Testing",
             RunStage::SelfReviewing => "Self-Review",
             RunStage::AgentReviewing => "Review",
@@ -258,10 +274,10 @@ impl RunStage {
 
     pub fn step_index(self) -> usize {
         match self {
-            RunStage::Cloning => 0,
+            RunStage::Cloning | RunStage::Ingesting => 0,
             RunStage::Planning => 1,
-            RunStage::Executing => 2,
-            RunStage::Testing => 3,
+            RunStage::Executing | RunStage::Retrieving => 2,
+            RunStage::Drafting | RunStage::Testing => 3,
             RunStage::SelfReviewing => 4,
             RunStage::AgentReviewing => 5,
         }
@@ -312,6 +328,12 @@ pub struct Ticket {
     #[serde(default)]
     pub latest_test_evaluation: Option<TestEvaluationResult>,
     #[serde(default)]
+    pub research: Option<ResearchTicketConfig>,
+    #[serde(default)]
+    pub latest_research_quality: Option<ResearchQualityScores>,
+    #[serde(default)]
+    pub latest_research_metrics: Option<ResearchRunMetrics>,
+    #[serde(default)]
     pub skills: Vec<InstalledSkill>,
     #[serde(default)]
     pub trace: Vec<TraceEntry>,
@@ -326,9 +348,21 @@ impl Ticket {
         self.task_type == TaskType::Coding
     }
 
+    pub fn is_research(&self) -> bool {
+        self.task_type == TaskType::Research
+    }
+
     pub fn coding_config(&self) -> Option<&CodingTicketConfig> {
         if self.is_coding() {
             self.coding.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub fn research_config(&self) -> Option<&ResearchTicketConfig> {
+        if self.is_research() {
+            self.research.as_ref()
         } else {
             None
         }
@@ -361,6 +395,12 @@ pub struct KanbanConfig {
     pub max_concurrent_agents: usize,
     #[serde(default = "default_max_rejections")]
     pub max_review_rejections: u32,
+    #[serde(default)]
+    pub decision_model_mode: DecisionModelMode,
+    #[serde(default = "default_gemini_decision_model")]
+    pub gemini_decision_model: String,
+    #[serde(default = "default_gemini_api_key_env")]
+    pub gemini_api_key_env: Option<String>,
 }
 
 fn default_provider() -> String {
@@ -387,6 +427,12 @@ fn default_max_concurrent() -> usize {
 fn default_max_rejections() -> u32 {
     DEFAULT_MAX_REVIEW_REJECTIONS
 }
+fn default_gemini_decision_model() -> String {
+    DEFAULT_GEMINI_DECISION_MODEL.to_string()
+}
+fn default_gemini_api_key_env() -> Option<String> {
+    Some("GEMINI_API_KEY".to_string())
+}
 
 impl Default for KanbanConfig {
     fn default() -> Self {
@@ -400,6 +446,9 @@ impl Default for KanbanConfig {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             max_concurrent_agents: DEFAULT_MAX_CONCURRENT_AGENTS,
             max_review_rejections: DEFAULT_MAX_REVIEW_REJECTIONS,
+            decision_model_mode: DecisionModelMode::SystemDefault,
+            gemini_decision_model: default_gemini_decision_model(),
+            gemini_api_key_env: default_gemini_api_key_env(),
         }
     }
 }
@@ -650,7 +699,7 @@ impl BoardStore {
         skills: Vec<InstalledSkill>,
     ) -> Result<Ticket> {
         let objective = input.objective.trim().to_string();
-        let description = input.description.trim().to_string();
+        let _description = input.description.trim().to_string();
         let acceptance_criteria = input.acceptance_criteria.trim().to_string();
         if objective.is_empty() {
             return Err(GuiError::Invalid("Objective is required".into()));
@@ -664,8 +713,54 @@ impl BoardStore {
 
         let coding = match task_type {
             TaskType::Coding => Some(coding.unwrap_or_default()),
-            TaskType::General => None,
+            TaskType::Research | TaskType::General => None,
         };
+        let research = match task_type {
+            TaskType::Research => Some(ResearchTicketConfig::default()),
+            TaskType::Coding | TaskType::General => None,
+        };
+        self.create_ticket_internal(input, task_type, coding, research, skills)
+    }
+
+    pub fn create_ticket_full(
+        &self,
+        input: NewTicketInput,
+        task_type: TaskType,
+        coding: Option<CodingTicketConfig>,
+        research: Option<ResearchTicketConfig>,
+        skills: Vec<InstalledSkill>,
+    ) -> Result<Ticket> {
+        let coding = match task_type {
+            TaskType::Coding => Some(coding.unwrap_or_default()),
+            TaskType::Research | TaskType::General => None,
+        };
+        let research = match task_type {
+            TaskType::Research => Some(research.unwrap_or_default()),
+            TaskType::Coding | TaskType::General => None,
+        };
+        self.create_ticket_internal(input, task_type, coding, research, skills)
+    }
+
+    fn create_ticket_internal(
+        &self,
+        input: NewTicketInput,
+        task_type: TaskType,
+        coding: Option<CodingTicketConfig>,
+        research: Option<ResearchTicketConfig>,
+        skills: Vec<InstalledSkill>,
+    ) -> Result<Ticket> {
+        let objective = input.objective.trim().to_string();
+        let description = input.description.trim().to_string();
+        let acceptance_criteria = input.acceptance_criteria.trim().to_string();
+        if objective.is_empty() {
+            return Err(GuiError::Invalid("Objective is required".into()));
+        }
+        if acceptance_criteria.is_empty() {
+            return Err(GuiError::Invalid("Acceptance criteria is required".into()));
+        }
+        if input.workspace_dir.as_os_str().is_empty() {
+            return Err(GuiError::Invalid("Workspace folder is required".into()));
+        }
 
         let mut detail_parts = vec![format!(
             "Added {} ticket to To-Do queue.",
@@ -687,6 +782,20 @@ impl BoardStore {
             }
             if c.run_all_tests {
                 detail_parts.push("Evaluation: runs full test suite.".into());
+            }
+        }
+        if let Some(r) = &research {
+            detail_parts.push(format!(
+                "Source docs: `{}` -> Output: `{}`.",
+                r.source_docs_subfolder,
+                r.resolve_report_rel_path(&objective)
+            ));
+            if let Some(tmpl) = &r.sample_template {
+                detail_parts.push(format!(
+                    "Template: `{}` (match format: {}).",
+                    tmpl.file_name,
+                    if r.match_sample_format { "on" } else { "off" }
+                ));
             }
         }
         if !skills.is_empty() {
@@ -732,6 +841,9 @@ impl BoardStore {
             task_type,
             coding,
             latest_test_evaluation: None,
+            research,
+            latest_research_quality: None,
+            latest_research_metrics: None,
             skills,
             trace: vec![TraceEntry {
                 timestamp_ms: ts,
@@ -1240,6 +1352,98 @@ impl BoardStore {
             self.bump();
         }
         Ok(())
+    }
+
+    /// Path to the per-ticket SQLite FTS5 SAG2 retrieval database.
+    pub fn sag2_db_path(&self, ticket_id: &str) -> PathBuf {
+        self.inner.kanban_dir.join("sag2").join(format!("{ticket_id}.db"))
+    }
+
+    pub fn set_research_metrics(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        metrics: ResearchRunMetrics,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() != Some(run_id) {
+                return Ok(());
+            }
+            ticket.latest_research_metrics = Some(metrics);
+            ticket.last_heartbeat_ms = Some(ts);
+            ticket.updated_at_ms = ts;
+            self.persist_state_locked(&guard)?;
+            drop(guard);
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn set_research_quality(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        quality: ResearchQualityScores,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() != Some(run_id) {
+                return Ok(());
+            }
+            ticket.latest_research_quality = Some(quality);
+            ticket.last_heartbeat_ms = Some(ts);
+            ticket.updated_at_ms = ts;
+            self.persist_state_locked(&guard)?;
+            drop(guard);
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn save_gemini_api_key(&self, api_key: &str) -> Result<()> {
+        let trimmed = api_key.trim();
+        let auth = freehand_core::auth::AuthStore::open(&self.inner.home);
+        let mut data = auth.load().unwrap_or_default();
+        if trimmed.is_empty() {
+            data.api_keys.remove("gemini");
+        } else {
+            data.api_keys.insert("gemini".into(), trimmed.to_string());
+        }
+        auth.save(&data)
+            .map_err(|e| GuiError::Io(format!("failed to save Gemini API key: {e}")))?;
+        self.bump();
+        Ok(())
+    }
+
+    pub fn has_saved_gemini_api_key(&self) -> bool {
+        freehand_core::auth::AuthStore::open(&self.inner.home)
+            .load()
+            .ok()
+            .and_then(|d| d.api_keys.get("gemini").cloned())
+            .is_some_and(|k| !k.trim().is_empty())
+    }
+
+    pub fn resolve_gemini_api_key(&self) -> Option<String> {
+        let cfg = self.config();
+        if let Some(saved) = freehand_core::auth::AuthStore::open(&self.inner.home)
+            .load()
+            .ok()
+            .and_then(|d| d.api_keys.get("gemini").cloned())
+            .filter(|k| !k.trim().is_empty())
+        {
+            return Some(saved);
+        }
+        let env_name = cfg
+            .gemini_api_key_env
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("GEMINI_API_KEY");
+        std::env::var(env_name)
+            .ok()
+            .filter(|k| !k.trim().is_empty())
     }
 
     pub fn append_trace(

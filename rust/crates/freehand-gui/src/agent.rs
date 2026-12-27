@@ -532,7 +532,15 @@ const MAX_ARTIFACTS_RECORDED: usize = 50;
 fn should_skip_dir_name(name: &str) -> bool {
     matches!(
         name,
-        ".git" | "target" | "node_modules" | ".venv" | "venv" | "__pycache__" | ".next" | "dist"
+        ".git"
+            | "target"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".next"
+            | "dist"
+            | ".freehand-sag2"
     )
 }
 
@@ -795,6 +803,11 @@ pub async fn run_execution_agent(
     let token = resolve_token(&store, &cfg);
     let log_dir = store.kanban_dir().join("logs").join(&ticket_id);
     let _ = std::fs::create_dir_all(&log_dir);
+
+    if initial_ticket.is_research() {
+        run_research_execution_agent(store, client, initial_ticket, cfg, token, run_id).await;
+        return;
+    }
 
     // --- PHASE 0: CODING REPOSITORY CLONE & LANGUAGE AUTO-SETUP ---
     if let Some(coding) = initial_ticket.coding_config().cloned() {
@@ -1498,6 +1511,11 @@ pub async fn run_review_agent(
     let log_dir = store.kanban_dir().join("logs").join(&ticket_id);
     let _ = std::fs::create_dir_all(&log_dir);
     let transcript_path = log_dir.join("agent_review_transcript.json");
+
+    if ticket.is_research() {
+        run_research_review_agent(store, client, ticket, cfg, token, run_id).await;
+        return;
+    }
 
     let base_prompt = freehand_engine::load_prompt(
         &transcript_path.to_string_lossy(),
@@ -2325,6 +2343,7 @@ pub struct TicketDraftRequest {
     pub skills: Vec<InstalledSkill>,
     pub task_type: TaskType,
     pub coding: Option<CodingTicketConfig>,
+    pub research: Option<crate::research::ResearchTicketConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2459,8 +2478,41 @@ pub async fn generate_ticket_draft(
         Respond with ONLY a valid JSON object: {\"description\": \"...\", \"acceptance_criteria\": \"...\"}. \
         Do not wrap the response in extra prose outside the JSON object.";
 
-    let task_type_block = match (req.task_type, req.coding.as_ref()) {
-        (TaskType::Coding, Some(c)) => {
+    let task_type_block = match (req.task_type, req.coding.as_ref(), req.research.as_ref()) {
+        (TaskType::Research, _, Some(r)) => {
+            let summary = crate::research::scan_source_docs_summary(
+                &req.workspace_dir,
+                &r.source_docs_subfolder,
+                Some(&r.output_folder),
+            );
+            let sample_note = r
+                .sample_template
+                .as_ref()
+                .map(|t| {
+                    format!(
+                        "Sample report template: `{}` (match format: {})",
+                        t.file_name, r.match_sample_format
+                    )
+                })
+                .unwrap_or_else(|| "Sample report template: none".into());
+            format!(
+                "Task Type: Research Report (Agentic SAG v2 golden-source retrieval)\n\
+                 Source Docs Subfolder: `{}` ({})\n\
+                 Sample Files: {}\n\
+                 Output Report Path: `{}`\n\
+                 {sample_note}\n\
+                 Draft Content Details (required sections/questions/tables) and Acceptance Criteria focused on golden-source citations, completeness, accuracy, and report output.",
+                r.source_docs_subfolder,
+                summary.format_badge(),
+                if summary.sample_files.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    summary.sample_files.join(", ")
+                },
+                r.resolve_report_rel_path(&objective)
+            )
+        }
+        (TaskType::Coding, Some(c), _) => {
             let repo = c
                 .repo_url
                 .as_deref()
@@ -2481,10 +2533,13 @@ pub async fn generate_ticket_draft(
                 }
             )
         }
-        (TaskType::Coding, None) => {
+        (TaskType::Coding, None, _) => {
             "Task Type: Coding\nEvaluation Policy: Must run and pass all tests".to_string()
         }
-        (TaskType::General, _) => "Task Type: General".to_string(),
+        (TaskType::Research, _, None) => {
+            "Task Type: Research Report (Agentic SAG v2 golden-source retrieval)".to_string()
+        }
+        (TaskType::General, _, _) => "Task Type: General".to_string(),
     };
 
     let prompt = format!(
@@ -2520,6 +2575,934 @@ pub async fn generate_ticket_draft(
         .await?;
     let (raw, _) = extract_reply_and_tool_calls(&resp);
     parse_ticket_draft(&raw)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchPlan {
+    pub report_outline: Vec<String>,
+    pub queries: Vec<String>,
+    pub raw: String,
+}
+
+pub fn parse_research_plan(raw: &str, fallback_objective: &str) -> ResearchPlan {
+    if let Some(v) = parse_json_payload::<Value>(raw) {
+        let outline: Vec<String> = v
+            .get("report_outline")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let queries: Vec<String> = v
+            .get("queries")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !queries.is_empty() {
+            return ResearchPlan {
+                report_outline: outline,
+                queries,
+                raw: raw.trim().to_string(),
+            };
+        }
+    }
+    // Fallback: extract numbered/bulleted lines or use the objective verbatim.
+    let mut queries = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        let cleaned = t
+            .strip_prefix("- ")
+            .or_else(|| t.strip_prefix("* "))
+            .or_else(|| {
+                let idx = t.find(". ")?;
+                if t[..idx].chars().all(|c| c.is_ascii_digit()) && idx > 0 {
+                    Some(&t[idx + 2..])
+                } else {
+                    None
+                }
+            });
+        if let Some(q) = cleaned {
+            let qt = q.trim();
+            if !qt.is_empty() && qt.len() >= 4 {
+                queries.push(qt.to_string());
+                if queries.len() >= 5 {
+                    break;
+                }
+            }
+        }
+    }
+    if queries.is_empty() {
+        queries.push(fallback_objective.trim().to_string());
+    }
+    ResearchPlan {
+        report_outline: Vec::new(),
+        queries,
+        raw: raw.trim().to_string(),
+    }
+}
+
+pub fn parse_research_quality_scores(
+    raw: &str,
+    min_score: u8,
+    has_template: bool,
+    iteration: u32,
+) -> crate::research::ResearchQualityScores {
+    use crate::research::ResearchQualityScores;
+    if let Some(v) = parse_json_payload::<Value>(raw) {
+        let clamp_u8 = |key: &str, default_v: u8| -> u8 {
+            v.get(key)
+                .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.round() as u64)))
+                .map(|n| n.min(100) as u8)
+                .unwrap_or(default_v)
+        };
+        let str_field = |key: &str| -> String {
+            v.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let raw_passed = v.get("passed").and_then(Value::as_bool).unwrap_or(false);
+        let default_score = if raw_passed { 80 } else { 50 };
+        let relevancy = clamp_u8("relevancy", default_score);
+        let completeness = clamp_u8("completeness", default_score);
+        let accuracy = clamp_u8("accuracy", default_score);
+        let format_adherence = if has_template || v.get("format_adherence").is_some() {
+            v.get("format_adherence")
+                .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.round() as u64)))
+                .map(|n| n.min(100) as u8)
+        } else {
+            None
+        };
+        let overall = ResearchQualityScores::compute_overall(
+            relevancy,
+            completeness,
+            accuracy,
+            format_adherence,
+        );
+        let meets = relevancy >= min_score && completeness >= min_score && accuracy >= min_score;
+        let passed = raw_passed && meets;
+        let mut gap = str_field("gap_analysis");
+        if raw_passed && !meets {
+            let note = format!(
+                "Quality score threshold ({min_score}/100) not met: relevancy={relevancy}, completeness={completeness}, accuracy={accuracy}."
+            );
+            gap = if gap.is_empty() {
+                note
+            } else {
+                format!("{note}\n{gap}")
+            };
+        }
+        return ResearchQualityScores {
+            relevancy,
+            relevancy_notes: str_field("relevancy_notes"),
+            completeness,
+            completeness_notes: str_field("completeness_notes"),
+            accuracy,
+            accuracy_notes: str_field("accuracy_notes"),
+            format_adherence,
+            format_notes: str_field("format_notes"),
+            overall,
+            passed,
+            summary: str_field("summary"),
+            gap_analysis: gap,
+            iteration,
+            timestamp_ms: now_ms(),
+        };
+    }
+
+    let verdict = parse_review_verdict(raw);
+    let score = if verdict.passed { 80 } else { 45 };
+    ResearchQualityScores {
+        relevancy: score,
+        relevancy_notes: String::new(),
+        completeness: score,
+        completeness_notes: String::new(),
+        accuracy: score,
+        accuracy_notes: String::new(),
+        format_adherence: if has_template { Some(score) } else { None },
+        format_notes: String::new(),
+        overall: score,
+        passed: verdict.passed && score >= min_score,
+        summary: verdict.summary,
+        gap_analysis: verdict.gap_analysis,
+        iteration,
+        timestamp_ms: now_ms(),
+    }
+}
+
+fn build_decision_scorer(
+    store: &BoardStore,
+    client: Arc<dyn LlmClient>,
+    cfg: &KanbanConfig,
+    token: &str,
+) -> Box<dyn crate::sag2::DecisionScorer> {
+    if cfg.decision_model_mode == crate::research::DecisionModelMode::Gemini {
+        if let Some(api_key) = store.resolve_gemini_api_key() {
+            return Box::new(crate::sag2::GeminiDecisionScorer::new(
+                api_key,
+                cfg.gemini_decision_model.clone(),
+            ));
+        }
+    }
+    Box::new(crate::sag2::SystemLlmDecisionScorer::new(
+        client,
+        cfg.clone(),
+        token.to_string(),
+    ))
+}
+
+fn format_verified_passages_block(passages: &[crate::sag2::PassageRecord]) -> String {
+    if passages.is_empty() {
+        return "(No passages retrieved from golden-source docs)".to_string();
+    }
+    passages
+        .iter()
+        .map(|p| {
+            format!(
+                "### [{} | {} | {}]\n{}",
+                p.passage_id, p.rel_path, p.heading, p.body
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Executes the Research workflow:
+/// Ingest (recursive TXT/MD/PDF/DOCX -> SAG2 FTS5) -> Loop (Plan -> Agentic SAG2 Retrieve ->
+/// Write Report -> Self-Evaluate) -> AgentReview.
+async fn run_research_execution_agent(
+    store: BoardStore,
+    client: Arc<dyn LlmClient>,
+    ticket: Ticket,
+    cfg: KanbanConfig,
+    token: String,
+    run_id: String,
+) {
+    let ticket_id = ticket.id.clone();
+    let res_cfg = ticket.research_config().cloned().unwrap_or_default();
+    let db_path = store.sag2_db_path(&ticket_id);
+    let report_rel_path = res_cfg.resolve_report_rel_path(&ticket.objective);
+    let report_abs_path = res_cfg
+        .resolve_output_dir(&ticket.workspace_dir)
+        .join(res_cfg.resolve_report_filename(&ticket.objective));
+
+    // --- PHASE 0: INGESTION INTO SAG v2 FTS5 ---
+    let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Ingesting);
+    let ws_clone = ticket.workspace_dir.clone();
+    let res_cfg_clone = res_cfg.clone();
+    let ingest_res = tokio::task::spawn_blocking(move || {
+        crate::research::discover_and_convert_docs(&ws_clone, &res_cfg_clone)
+    })
+    .await;
+
+    let (docs, warnings) = match ingest_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            let reason = format!("Research document ingestion failed: {err}");
+            let _ = store.append_trace(&ticket_id, Some(&run_id), 0, TraceKind::Error, "Ingestion failed", &reason);
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::Blocked,
+                    blocked_reason: Some(reason.clone()),
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Moved to Blocked (ingestion failed)".into(),
+                    summary_detail: reason,
+                },
+            );
+            return;
+        }
+        Err(err) => {
+            let reason = format!("Ingestion task error: {err}");
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::Blocked,
+                    blocked_reason: Some(reason.clone()),
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Moved to Blocked (ingestion error)".into(),
+                    summary_detail: reason,
+                },
+            );
+            return;
+        }
+    };
+
+    let docs_converted = docs.iter().filter(|d| d.converted_to_md).count();
+    let mut sag_store = match crate::sag2::Sag2Store::open(&db_path, crate::sag2::Sag2Config::default()) {
+        Ok(s) => s,
+        Err(err) => {
+            let reason = format!("Failed to open SAG2 database: {err}");
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::Blocked,
+                    blocked_reason: Some(reason.clone()),
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Moved to Blocked (SAG2 init error)".into(),
+                    summary_detail: reason,
+                },
+            );
+            return;
+        }
+    };
+    let ingest_stats = match sag_store.ingest_documents(&docs) {
+        Ok(st) => st,
+        Err(err) => {
+            let reason = format!("SAG2 indexing failed: {err}");
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::Blocked,
+                    blocked_reason: Some(reason.clone()),
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Moved to Blocked (SAG2 indexing error)".into(),
+                    summary_detail: reason,
+                },
+            );
+            return;
+        }
+    };
+
+    let mut metrics = crate::research::ResearchRunMetrics {
+        ingest_duration_ms: ingest_stats.duration_ms,
+        docs_ingested: ingest_stats.docs_indexed,
+        docs_converted,
+        passages_indexed: ingest_stats.passages_indexed,
+        report_rel_path: Some(report_rel_path.clone()),
+        ..Default::default()
+    };
+    let _ = store.set_research_metrics(&ticket_id, &run_id, metrics.clone());
+
+    let catalog_lines: Vec<String> = docs
+        .iter()
+        .map(|d| format!("- `{}` ({}{}) — {}", d.rel_path, d.source_format, if d.converted_to_md { "→md" } else { "" }, d.title))
+        .collect();
+    let warn_note = if warnings.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nSkipped/warnings:\n- {}", warnings.join("\n- "))
+    };
+    let _ = store.append_trace(
+        &ticket_id,
+        Some(&run_id),
+        0,
+        TraceKind::System,
+        format!(
+            "Ingested {} doc(s) → {} SAG2 passage(s) ({}ms)",
+            ingest_stats.docs_indexed, ingest_stats.passages_indexed, ingest_stats.duration_ms
+        ),
+        format!(
+            "Decision model: {} ({})\nSource folder: `{}`\n\nCatalog:\n{}{warn_note}",
+            cfg.decision_model_mode.label(),
+            if cfg.decision_model_mode == crate::research::DecisionModelMode::Gemini {
+                if store.resolve_gemini_api_key().is_some() {
+                    cfg.gemini_decision_model.as_str()
+                } else {
+                    "fallback: no Gemini key set"
+                }
+            } else {
+                cfg.model_id.as_str()
+            },
+            res_cfg.source_docs_subfolder,
+            catalog_lines.join("\n")
+        ),
+    );
+
+    let skills_block = format_installed_skills_block(&ticket.skills);
+    let comments_block = format_comments_block(&ticket);
+    let template_block = if res_cfg.match_sample_format {
+        res_cfg.sample_template.as_ref().map(|t| {
+            format!(
+                "Sample Report Format Template (`{}`) — STRICTLY follow this structure, section headings, tone, and table style:\n\n{}",
+                t.file_name, t.markdown_content
+            )
+        }).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let scorer = build_decision_scorer(&store, client.clone(), &cfg, &token);
+    let mut prior_gap = ticket.latest_gap_analysis.clone();
+    let mut evidence_map: BTreeMap<String, crate::sag2::PassageRecord> = BTreeMap::new();
+
+    for iter in 1..=cfg.max_iterations {
+        if !store.is_run_active(&ticket_id, &run_id) {
+            return;
+        }
+        let _ = store.set_iteration(&ticket_id, &run_id, iter);
+
+        // --- PHASE 1: RESEARCH QUERY PLANNING ---
+        let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Planning);
+        let plan_instructions = "You are a senior research planning agent. \
+            Decompose the user's Research Objective and Content Details into a structured report outline and \
+            2 to 5 focused retrieval queries for the Agentic SAG2 golden-source database. \
+            Include any missing aspects from prior gap analysis or human feedback. \
+            Output STRICT JSON only: {\"report_outline\": [\"...\"], \"queries\": [\"...\"]}.";
+        let plan_prompt = format!(
+            "Ticket: {}\n\
+             Research Objective:\n{}\n\n\
+             Content Details:\n{}\n\n\
+             Acceptance Criteria:\n{}\n\n\
+             Golden-Source Document Catalog:\n{}\n\n\
+             {}\n\n\
+             Installed Skills:\n{skills_block}\n\n\
+             Human / Review Comments:\n{comments_block}\n\n\
+             Prior Gap Analysis (address every gap!):\n{}",
+            ticket.id,
+            ticket.objective,
+            ticket.description,
+            ticket.acceptance_criteria,
+            catalog_lines.join("\n"),
+            if template_block.is_empty() {
+                "Sample Report Template: None".to_string()
+            } else {
+                format!(
+                    "Sample Template Headings: {}",
+                    res_cfg
+                        .sample_template
+                        .as_ref()
+                        .map(|t| t.outline_headings.join(" | "))
+                        .unwrap_or_default()
+                )
+            },
+            prior_gap.as_deref().unwrap_or("None")
+        );
+        let plan_items = vec![serde_json::json!({"type": "message", "role": "user", "content": plan_prompt})];
+        let plan_resp = match client.invoke(&cfg, &token, plan_instructions, &plan_items, &[]).await {
+            Ok(r) => {
+                record_response_usage(&store, &ticket_id, &cfg, &r);
+                r
+            }
+            Err(err) => {
+                let reason = format!("Research planning failed: {err}");
+                let _ = store.complete_agent_run(
+                    &ticket_id,
+                    &run_id,
+                    RunOutcome {
+                        target_column: Column::Blocked,
+                        blocked_reason: Some(reason.clone()),
+                        increment_rejections: false,
+                        reset_rejections: false,
+                        summary_title: "Moved to Blocked (plan error)".into(),
+                        summary_detail: reason,
+                    },
+                );
+                return;
+            }
+        };
+        let (plan_text, _) = extract_reply_and_tool_calls(&plan_resp);
+        let plan = parse_research_plan(&plan_text, &ticket.objective);
+        metrics.queries_planned += plan.queries.len();
+        let plan_md = format!(
+            "### Report Outline\n{}\n\n### SAG2 Queries\n{}",
+            if plan.report_outline.is_empty() {
+                "- (Default grounded structure)".to_string()
+            } else {
+                plan.report_outline
+                    .iter()
+                    .map(|s| format!("- {s}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            plan.queries
+                .iter()
+                .enumerate()
+                .map(|(i, q)| format!("{}. {q}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let _ = store.set_latest_plan(&ticket_id, &run_id, plan_md.clone());
+        let _ = store.append_trace(
+            &ticket_id,
+            Some(&run_id),
+            iter,
+            TraceKind::Plan,
+            format!("Iter {iter}/{}: Research Query Plan ({} queries)", cfg.max_iterations, plan.queries.len()),
+            plan_md,
+        );
+
+        // --- PHASE 2: AGENTIC SAG v2 RETRIEVAL ---
+        let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Retrieving);
+        for (q_ix, query) in plan.queries.iter().enumerate() {
+            if !store.is_run_active(&ticket_id, &run_id) {
+                return;
+            }
+            let sag_out = crate::sag2::run_agentic_sag2_query(
+                &sag_store,
+                query,
+                client.clone(),
+                &cfg,
+                &token,
+                Some(scorer.as_ref()),
+            )
+            .await;
+            metrics.tool_calls_used += sag_out.tool_calls_used;
+            metrics.bm25_ms += sag_out.bm25_ms;
+            metrics.expansion_ms += sag_out.expansion_ms;
+            metrics.jev_ms += sag_out.jev_ms;
+            metrics.jev_degraded_count += sag_out.jev_degraded_count;
+            metrics.hallucinated_ids_dropped += sag_out.hallucinated_ids_dropped;
+            if sag_out.budget_exhausted {
+                metrics.budget_exhausted_count += 1;
+            }
+            for p in sag_out.verified_passages {
+                evidence_map.entry(p.passage_id.clone()).or_insert(p);
+            }
+            metrics.verified_passages_count = evidence_map.len();
+            let _ = store.set_research_metrics(&ticket_id, &run_id, metrics.clone());
+
+            let trace_detail = format!(
+                "Query: `{query}`\nTool calls: {} | Verified passages total: {} | Hallucinated dropped: {}{}\n\n{}\n\nIntent: {}",
+                sag_out.tool_calls_used,
+                evidence_map.len(),
+                sag_out.hallucinated_ids_dropped,
+                if sag_out.budget_exhausted { " [budget exhausted]" } else { "" },
+                sag_out.search_trace.join("\n"),
+                if sag_out.intent_summary.is_empty() { "—" } else { &sag_out.intent_summary }
+            );
+            let _ = store.append_trace(
+                &ticket_id,
+                Some(&run_id),
+                iter,
+                TraceKind::SagSearch,
+                format!("Iter {iter} • SAG2 Query {}/{} ({} calls)", q_ix + 1, plan.queries.len(), sag_out.tool_calls_used),
+                trace_detail,
+            );
+        }
+
+        if !store.is_run_active(&ticket_id, &run_id) {
+            return;
+        }
+
+        // --- PHASE 3: GROUNDED REPORT WRITING ---
+        let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Drafting);
+        let verified_list: Vec<crate::sag2::PassageRecord> = evidence_map.values().cloned().collect();
+        let evidence_block = format_verified_passages_block(&verified_list);
+        let write_instructions = "You are a senior research analyst writing a comprehensive, well-structured Markdown research report. \
+            Ground EVERY factual claim strictly in the provided Verified Golden-Source Passages and cite them inline as `[P-xxxx | filename]`. \
+            Do NOT fabricate numbers, quotes, citations, or facts absent from the passages. \
+            If a Sample Report Format Template is provided, mirror its headings, layout, and tone faithfully. \
+            Output ONLY the final Markdown report.";
+        let write_prompt = format!(
+            "Objective:\n{}\n\n\
+             Content Details:\n{}\n\n\
+             Acceptance Criteria:\n{}\n\n\
+             Installed Research Skills:\n{skills_block}\n\n\
+             {}\n\n\
+             Prior Gap Analysis (fix every item!):\n{}\n\n\
+             Verified Golden-Source Passages ({} total):\n{evidence_block}",
+            ticket.objective,
+            ticket.description,
+            ticket.acceptance_criteria,
+            template_block,
+            prior_gap.as_deref().unwrap_or("None"),
+            verified_list.len()
+        );
+        let write_items = vec![serde_json::json!({"type": "message", "role": "user", "content": write_prompt})];
+        let write_resp = match client.invoke(&cfg, &token, write_instructions, &write_items, &[]).await {
+            Ok(r) => {
+                record_response_usage(&store, &ticket_id, &cfg, &r);
+                r
+            }
+            Err(err) => {
+                let reason = format!("Report generation failed: {err}");
+                let _ = store.complete_agent_run(
+                    &ticket_id,
+                    &run_id,
+                    RunOutcome {
+                        target_column: Column::Blocked,
+                        blocked_reason: Some(reason.clone()),
+                        increment_rejections: false,
+                        reset_rejections: false,
+                        summary_title: "Moved to Blocked (report write error)".into(),
+                        summary_detail: reason,
+                    },
+                );
+                return;
+            }
+        };
+        let (report_md, _) = extract_reply_and_tool_calls(&write_resp);
+        if let Some(parent) = report_abs_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let art_kind = if report_abs_path.exists() {
+            ArtifactKind::Modified
+        } else {
+            ArtifactKind::Created
+        };
+        if let Err(e) = std::fs::write(&report_abs_path, &report_md) {
+            let reason = format!("Failed to write report to {}: {e}", report_abs_path.display());
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::Blocked,
+                    blocked_reason: Some(reason.clone()),
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Moved to Blocked (file write error)".into(),
+                    summary_detail: reason,
+                },
+            );
+            return;
+        }
+        let _ = store.set_artifacts(
+            &ticket_id,
+            &run_id,
+            vec![ArtifactChange {
+                kind: art_kind,
+                path: report_rel_path.clone(),
+            }],
+        );
+        let summary = format!(
+            "Generated research report at `{report_rel_path}` ({} chars, {} verified golden-source passages from {} docs).",
+            report_md.chars().count(),
+            verified_list.len(),
+            metrics.docs_ingested
+        );
+        let _ = store.set_completion_summary(&ticket_id, &run_id, summary.clone());
+        let _ = store.append_trace(
+            &ticket_id,
+            Some(&run_id),
+            iter,
+            TraceKind::Step,
+            format!("Iter {iter} • Report written to {report_rel_path}"),
+            format!("{summary}\n\n{}", truncate_utf8(&report_md, TRACE_PREVIEW_BYTES)),
+        );
+
+        // --- PHASE 4: SELF-EVALUATION ---
+        let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::SelfReviewing);
+        let eval_instructions = "You are a strict Research Self-Evaluation Agent. \
+            Evaluate whether the generated report is complete, factually accurate against the golden-source passages, \
+            and adheres to the user's Objective, Content Details, Acceptance Criteria, and Sample Template (if provided). \
+            Respond with STRICT JSON only: {\"passed\": true|false, \"summary\": \"...\", \"gap_analysis\": \"...\"}.";
+        let eval_prompt = format!(
+            "Objective:\n{}\n\nContent Details:\n{}\n\nAcceptance Criteria:\n{}\n\n{}\n\n\
+             Generated Report (`{report_rel_path}`):\n{}\n\n\
+             Verified Golden-Source Passages:\n{}",
+            ticket.objective,
+            ticket.description,
+            ticket.acceptance_criteria,
+            template_block,
+            truncate_utf8(&report_md, 14_000),
+            truncate_utf8(&evidence_block, 14_000)
+        );
+        let eval_items = vec![serde_json::json!({"type": "message", "role": "user", "content": eval_prompt})];
+        let eval_resp = match client.invoke(&cfg, &token, eval_instructions, &eval_items, &[]).await {
+            Ok(r) => {
+                record_response_usage(&store, &ticket_id, &cfg, &r);
+                r
+            }
+            Err(err) => {
+                let reason = format!("Research self-evaluation failed: {err}");
+                let _ = store.complete_agent_run(
+                    &ticket_id,
+                    &run_id,
+                    RunOutcome {
+                        target_column: Column::Blocked,
+                        blocked_reason: Some(reason.clone()),
+                        increment_rejections: false,
+                        reset_rejections: false,
+                        summary_title: "Moved to Blocked (eval error)".into(),
+                        summary_detail: reason,
+                    },
+                );
+                return;
+            }
+        };
+        let (eval_text, _) = extract_reply_and_tool_calls(&eval_resp);
+        let verdict = parse_review_verdict(&eval_text);
+
+        if verdict.passed {
+            let _ = store.append_trace(
+                &ticket_id,
+                Some(&run_id),
+                iter,
+                TraceKind::SelfReview,
+                format!("Iter {iter} Self-Evaluation: PASS"),
+                &verdict.summary,
+            );
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::AgentReview,
+                    blocked_reason: None,
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Moved to Agent Review (quality scoring)".into(),
+                    summary_detail: verdict.summary,
+                },
+            );
+            return;
+        }
+
+        let gap = if verdict.gap_analysis.trim().is_empty() {
+            verdict.summary.clone()
+        } else {
+            verdict.gap_analysis.clone()
+        };
+        prior_gap = Some(gap.clone());
+        let _ = store.set_latest_gap(&ticket_id, &run_id, gap.clone());
+        let _ = store.append_trace(
+            &ticket_id,
+            Some(&run_id),
+            iter,
+            TraceKind::GapAnalysis,
+            format!("Iter {iter} Self-Evaluation: FAIL (looping back to planning)"),
+            &gap,
+        );
+        if iter == cfg.max_iterations {
+            let reason = format!(
+                "Max iterations ({}) reached without passing research self-evaluation. Latest gap:\n{gap}",
+                cfg.max_iterations
+            );
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::Blocked,
+                    blocked_reason: Some(reason.clone()),
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Moved to Blocked (max iterations)".into(),
+                    summary_detail: reason,
+                },
+            );
+            return;
+        }
+    }
+}
+
+/// Independent Agent Review for Research tickets: computes 0..=100 scores for
+/// Content Relevancy, Completeness, Accuracy, and optional Format Adherence.
+async fn run_research_review_agent(
+    store: BoardStore,
+    client: Arc<dyn LlmClient>,
+    ticket: Ticket,
+    cfg: KanbanConfig,
+    token: String,
+    run_id: String,
+) {
+    let ticket_id = ticket.id.clone();
+    let res_cfg = ticket.research_config().cloned().unwrap_or_default();
+    let has_template = res_cfg.match_sample_format && res_cfg.sample_template.is_some();
+    let report_rel = res_cfg.resolve_report_rel_path(&ticket.objective);
+    let report_abs = res_cfg
+        .resolve_output_dir(&ticket.workspace_dir)
+        .join(res_cfg.resolve_report_filename(&ticket.objective));
+    let report_md = std::fs::read_to_string(&report_abs).unwrap_or_default();
+
+    let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::AgentReviewing);
+
+    let db_path = store.sag2_db_path(&ticket_id);
+    let evidence_block = if db_path.exists() {
+        crate::sag2::Sag2Store::open(&db_path, crate::sag2::Sag2Config::default())
+            .ok()
+            .map(|s| {
+                let hits = s.fetch_bm25_pool(&ticket.objective, 16);
+                format_verified_passages_block(&hits)
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let template_note = if has_template {
+        res_cfg
+            .sample_template
+            .as_ref()
+            .map(|t| format!("Sample Format Template (`{}`):\n{}", t.file_name, truncate_utf8(&t.markdown_content, 6_000)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let instructions = format!(
+        "You are an INDEPENDENT RESEARCH QUALITY REVIEW AGENT.\n\
+         Evaluate the generated report strictly against the user's Objective, Content Details, Acceptance Criteria, \
+         and golden-source SAG2 passages{}.\n\
+         Assign integer scores from 0 to 100 for:\n\
+         - `relevancy`: How tightly the report addresses the user's Objective and Content Details.\n\
+         - `completeness`: Whether all requested questions, sections, and acceptance criteria are thoroughly covered.\n\
+         - `accuracy`: Whether claims, figures, and citations are strictly faithful to the golden-source passages.\n\
+         {}\
+         Pass threshold: relevancy, completeness, and accuracy MUST each be >= {}.\n\
+         Respond with STRICT JSON only:\n\
+         {{\"passed\": true|false, \"relevancy\": 0-100, \"relevancy_notes\": \"...\", \"completeness\": 0-100, \"completeness_notes\": \"...\", \"accuracy\": 0-100, \"accuracy_notes\": \"...\"{}, \"summary\": \"...\", \"gap_analysis\": \"...\"}}",
+        if has_template { " and the Sample Report Format Template" } else { "" },
+        if has_template { "- `format_adherence`: How closely the report matches the Sample Report Format Template.\n" } else { "" },
+        res_cfg.min_quality_score,
+        if has_template { ", \"format_adherence\": 0-100, \"format_notes\": \"...\"" } else { "" }
+    );
+    let prompt = format!(
+        "Objective:\n{}\n\nContent Details:\n{}\n\nAcceptance Criteria:\n{}\n\n{template_note}\n\n\
+         Generated Report (`{report_rel}`):\n{}\n\n\
+         Golden-Source SAG2 Reference Passages:\n{}",
+        ticket.objective,
+        ticket.description,
+        ticket.acceptance_criteria,
+        if report_md.is_empty() {
+            "(REPORT FILE MISSING!)"
+        } else {
+            &report_md
+        },
+        truncate_utf8(&evidence_block, 14_000)
+    );
+    let items = vec![serde_json::json!({"type": "message", "role": "user", "content": prompt})];
+    let resp = match client.invoke(&cfg, &token, &instructions, &items, &[]).await {
+        Ok(r) => {
+            record_response_usage(&store, &ticket_id, &cfg, &r);
+            r
+        }
+        Err(err) => {
+            let reason = format!("Research quality review failed: {err}");
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::Blocked,
+                    blocked_reason: Some(reason.clone()),
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Moved to Blocked (review error)".into(),
+                    summary_detail: reason,
+                },
+            );
+            return;
+        }
+    };
+    let (raw_text, _) = extract_reply_and_tool_calls(&resp);
+    let mut scores = parse_research_quality_scores(
+        &raw_text,
+        res_cfg.min_quality_score,
+        has_template,
+        ticket.current_iteration,
+    );
+    if report_md.trim().is_empty() {
+        scores.passed = false;
+        scores.completeness = 0;
+        scores.overall = 0;
+        scores.gap_analysis = format!("Generated report file `{report_rel}` is missing or empty.");
+    }
+
+    let _ = store.set_research_quality(&ticket_id, &run_id, scores.clone());
+    let _ = store.set_latest_review_result(
+        &ticket_id,
+        &run_id,
+        ReviewResult {
+            passed: scores.passed,
+            summary: format!(
+                "Relevancy: {}/100 | Completeness: {}/100 | Accuracy: {}/100{} (Overall: {}/100)\n\n{}",
+                scores.relevancy,
+                scores.completeness,
+                scores.accuracy,
+                scores
+                    .format_adherence
+                    .map(|f| format!(" | Format: {f}/100"))
+                    .unwrap_or_default(),
+                scores.overall,
+                scores.summary
+            ),
+            gap_analysis: scores.gap_analysis.clone(),
+            iteration: ticket.current_iteration,
+            timestamp_ms: now_ms(),
+        },
+    );
+    let _ = store.append_trace(
+        &ticket_id,
+        Some(&run_id),
+        ticket.current_iteration,
+        TraceKind::AgentReview,
+        format!(
+            "Research Quality Review: {} (Rel {} • Comp {} • Acc {})",
+            if scores.passed { "PASS" } else { "FAIL" },
+            scores.relevancy,
+            scores.completeness,
+            scores.accuracy
+        ),
+        format!(
+            "{}\n\nRelevancy ({}): {}\nCompleteness ({}): {}\nAccuracy ({}): {}{}",
+            scores.summary,
+            scores.relevancy,
+            scores.relevancy_notes,
+            scores.completeness,
+            scores.completeness_notes,
+            scores.accuracy,
+            scores.accuracy_notes,
+            scores
+                .format_adherence
+                .map(|f| format!("\nFormat Adherence ({f}): {}", scores.format_notes))
+                .unwrap_or_default()
+        ),
+    );
+
+    if scores.passed {
+        let _ = store.complete_agent_run(
+            &ticket_id,
+            &run_id,
+            RunOutcome {
+                target_column: Column::HumanReview,
+                blocked_reason: None,
+                increment_rejections: false,
+                reset_rejections: true,
+                summary_title: "Passed Quality Review -> Human Review".into(),
+                summary_detail: format!("Overall quality score {}/100.", scores.overall),
+            },
+        );
+    } else {
+        let rejections = ticket.review_rejections + 1;
+        let _ = store.set_latest_gap(&ticket_id, &run_id, scores.gap_analysis.clone());
+        let (target, blocked, title) = if rejections >= cfg.max_review_rejections {
+            (
+                Column::Blocked,
+                Some(format!(
+                    "Research quality review failed {rejections} time(s) (Rel {}, Comp {}, Acc {}):\n{}",
+                    scores.relevancy, scores.completeness, scores.accuracy, scores.gap_analysis
+                )),
+                "Moved to Blocked (review rejections exceeded)".into(),
+            )
+        } else {
+            (
+                Column::ToDo,
+                None,
+                "Quality Review FAIL -> Returned to To-Do".into(),
+            )
+        };
+        let _ = store.complete_agent_run(
+            &ticket_id,
+            &run_id,
+            RunOutcome {
+                target_column: target,
+                blocked_reason: blocked,
+                increment_rejections: true,
+                reset_rejections: false,
+                summary_title: title,
+                summary_detail: scores.gap_analysis,
+            },
+        );
+    }
 }
 
 #[cfg(test)]

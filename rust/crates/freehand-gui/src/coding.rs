@@ -12,17 +12,19 @@ pub const DEFAULT_TEST_TIMEOUT_SECS: u64 = 300;
 #[serde(rename_all = "snake_case")]
 pub enum TaskType {
     Coding,
+    Research,
     #[default]
     General,
 }
 
 impl TaskType {
-    /// Ordered list of task types shown in the Create Task Ticket UI (Coding first, General base).
-    pub const ALL: [TaskType; 2] = [TaskType::Coding, TaskType::General];
+    /// Ordered list of task types shown in the Create Task Ticket UI.
+    pub const ALL: [TaskType; 3] = [TaskType::Coding, TaskType::Research, TaskType::General];
 
     pub fn label(self) -> &'static str {
         match self {
             TaskType::Coding => "Coding",
+            TaskType::Research => "Research",
             TaskType::General => "General",
         }
     }
@@ -30,6 +32,7 @@ impl TaskType {
     pub fn icon(self) -> &'static str {
         match self {
             TaskType::Coding => "💻",
+            TaskType::Research => "🔬",
             TaskType::General => "📋",
         }
     }
@@ -39,8 +42,11 @@ impl TaskType {
             TaskType::Coding => {
                 "Clone a GitHub repo, load language best-practice skills, and run all tests on evaluation."
             }
+            TaskType::Research => {
+                "Ingest golden-source docs with SAG v2, generate a grounded report, and score quality."
+            }
             TaskType::General => {
-                "Base ticket form for general workspace tasks, research, documentation, or custom flows."
+                "Base ticket form for general workspace tasks, documentation, or custom flows."
             }
         }
     }
@@ -48,6 +54,7 @@ impl TaskType {
     pub fn accent_hex(self) -> u32 {
         match self {
             TaskType::Coding => 0x10b981,
+            TaskType::Research => 0xa855f7,
             TaskType::General => 0x38bdf8,
         }
     }

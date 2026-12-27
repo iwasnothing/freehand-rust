@@ -1985,6 +1985,258 @@ async fn provider_reported_cost_sets_cost_known_for_unlisted_models() {
     assert_eq!(loaded.usage.llm_calls, 4);
 }
 
+#[tokio::test]
+async fn research_ticket_ingests_docs_runs_sag2_loop_and_scores_review() {
+    use freehand_gui::research::{
+        extract_markdown_headings, ResearchTicketConfig, SampleReportTemplate,
+    };
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let nested_src = ws.join("source_docs").join("nested");
+    std::fs::create_dir_all(&nested_src).unwrap();
+    std::fs::write(
+        ws.join("source_docs").join("overview.md"),
+        "# Executive Summary\n\nSolar adoption grew 42% YoY in 2025 driven by grid-scale batteries.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        nested_src.join("risks.txt"),
+        "Supply chain bottlenecks and transformer lead times remain the primary deployment risk.\n",
+    )
+    .unwrap();
+
+    let template_md = "# Title\n\n## Executive Summary\n\n## Key Risks\n";
+    let template = SampleReportTemplate {
+        file_name: "sample_report.md".into(),
+        source_path: Some(tmp.path().join("sample_report.md")),
+        markdown_content: template_md.into(),
+        outline_headings: extract_markdown_headings(template_md),
+    };
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket_full(
+            NewTicketInput {
+                objective: "Solar Trends 2025".into(),
+                description: "Cover growth drivers and primary deployment risks with citations.".into(),
+                acceptance_criteria: "- Includes growth % and primary risks\n- Matches template headings".into(),
+                workspace_dir: ws.clone(),
+            },
+            freehand_gui::coding::TaskType::Research,
+            None,
+            Some(ResearchTicketConfig {
+                source_docs_subfolder: "source_docs".into(),
+                output_folder: "reports".into(),
+                output_filename: Some("solar-2025.md".into()),
+                sample_template: Some(template),
+                match_sample_format: true,
+                min_quality_score: 70,
+            }),
+            vec![freehand_gui::skills::default_research_skill()],
+        )
+        .unwrap();
+
+    let plan_1 = r#"{"strategy":"Check growth","queries":[{"query":"solar adoption growth","synonyms":["PV expansion"],"sub_question":"Growth drivers"}]}"#;
+    let sag_stop = r#"{"intent_summary":"Collected","confirmed_relations":[],"unresolved_relations":[],"selected_passage_ids":[],"reasoning":"Done"}"#;
+    let draft_1 = "# Solar Trends 2025\n\n## Executive Summary\n\nSolar adoption grew 42% YoY [overview.md].\n";
+    let self_eval_fail = r#"{"passed":false,"summary":"Missing risks section","gap_analysis":"Add Key Risks citing transformer lead times"}"#;
+    let plan_2 = r#"{"strategy":"Check risks","queries":[{"query":"transformer lead times risk","synonyms":["bottleneck"],"sub_question":"Deployment risks"}]}"#;
+    let draft_2 = "# Solar Trends 2025\n\n## Executive Summary\n\nSolar adoption grew 42% YoY in 2025 driven by grid-scale batteries.\n\n## Key Risks\n\nSupply chain bottlenecks and transformer lead times remain the primary deployment risk.\n";
+    let self_eval_pass = r#"{"passed":true,"summary":"Complete and grounded","gap_analysis":""}"#;
+    let review_pass = r#"{"passed":true,"relevancy":92,"relevancy_notes":"Directly answers objective","completeness":88,"completeness_notes":"Covers growth and risks","accuracy":95,"accuracy_notes":"All facts grounded","format_adherence":90,"format_notes":"Matches template headings","summary":"High quality grounded report.","gap_analysis":""}"#;
+
+    let llm = ScriptedLlm::new(vec![
+        // Iter 1: Plan -> SAG2 stop -> Write -> Self-Eval FAIL
+        text_response(plan_1),
+        text_response(sag_stop),
+        text_response(draft_1),
+        text_response(self_eval_fail),
+        // Iter 2: Plan -> SAG2 stop -> Write -> Self-Eval PASS
+        text_response(plan_2),
+        text_response(sag_stop),
+        text_response(draft_2),
+        text_response(self_eval_pass),
+        // Independent Agent Review -> PASS with quality scores
+        text_response(review_pass),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+    wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(10)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let loaded = store.get_ticket(&ticket.id).unwrap();
+    assert!(loaded.is_research());
+    let report_path = ws.join("reports").join("solar-2025.md");
+    assert!(report_path.exists(), "expected generated report at {report_path:?}");
+    let report_content = std::fs::read_to_string(&report_path).unwrap();
+    assert!(report_content.contains("42% YoY"), "report missing growth fact");
+    assert!(report_content.contains("transformer lead times"), "report missing risk fact");
+
+    let q = loaded
+        .latest_research_quality
+        .as_ref()
+        .expect("expected research quality scores");
+    assert!(q.passed);
+    assert_eq!(q.relevancy, 92);
+    assert_eq!(q.completeness, 88);
+    assert_eq!(q.accuracy, 95);
+    assert_eq!(q.format_adherence, Some(90));
+
+    let metrics = loaded
+        .latest_research_metrics
+        .as_ref()
+        .expect("expected SAG2 metrics");
+    assert_eq!(metrics.docs_ingested, 2);
+    assert!(metrics.passages_indexed >= 2);
+    assert_eq!(
+        metrics.report_rel_path.as_deref(),
+        Some("reports/solar-2025.md")
+    );
+
+    // Reload from disk and verify persistence
+    let reopened = BoardStore::open(tmp.path()).unwrap();
+    let reloaded = reopened.get_ticket(&ticket.id).unwrap();
+    assert_eq!(reloaded.latest_research_quality, loaded.latest_research_quality);
+    assert_eq!(reloaded.latest_research_metrics, loaded.latest_research_metrics);
+}
+
+#[tokio::test]
+async fn research_review_rejects_low_accuracy_even_if_llm_claims_pass() {
+    use freehand_gui::research::ResearchTicketConfig;
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let src = ws.join("docs");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("notes.md"), "# Notes\n\nRevenue was $10M in Q1.\n").unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.max_iterations = 1;
+    store.update_config(cfg).unwrap();
+
+    let ticket = store
+        .create_ticket_full(
+            NewTicketInput {
+                objective: "Q1 Revenue Summary".into(),
+                description: "Summarize revenue.".into(),
+                acceptance_criteria: "- Accurate revenue figure".into(),
+                workspace_dir: ws,
+            },
+            freehand_gui::coding::TaskType::Research,
+            None,
+            Some(ResearchTicketConfig {
+                source_docs_subfolder: "docs".into(),
+                output_folder: "reports".into(),
+                output_filename: Some("q1.md".into()),
+                sample_template: None,
+                match_sample_format: false,
+                min_quality_score: 70,
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+
+    let llm = ScriptedLlm::new(vec![
+        text_response(r#"{"strategy":"Lookup revenue","queries":[{"query":"revenue Q1","synonyms":["sales"],"sub_question":"Q1 revenue"}]}"#),
+        text_response(r#"{"intent_summary":"Done","confirmed_relations":[],"unresolved_relations":[],"selected_passage_ids":[],"reasoning":"Done"}"#),
+        text_response("# Q1 Summary\n\nRevenue was $99M (hallucinated).\n"),
+        text_response(r#"{"passed":true,"summary":"Looks okay","gap_analysis":""}"#),
+        // LLM claims passed: true, but accuracy is 45 (< 70 threshold) -> MUST be gated to FAIL!
+        text_response(
+            r#"{"passed":true,"relevancy":85,"relevancy_notes":"On topic","completeness":80,"completeness_notes":"Has section","accuracy":45,"accuracy_notes":"Wrong revenue figure","summary":"Passed overall","gap_analysis":""}"#,
+        ),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(t) = store.get_ticket(&ticket.id) {
+            if t.trace
+                .iter()
+                .any(|e| e.kind == TraceKind::StatusChange && e.title.contains("Quality Review FAIL"))
+            {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Quality Review FAIL threshold gate"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let loaded = store.get_ticket(&ticket.id).unwrap();
+    let q = loaded
+        .latest_research_quality
+        .as_ref()
+        .expect("quality scores recorded");
+    assert_eq!(q.accuracy, 45);
+    assert!(
+        !q.passed,
+        "programmatic threshold gate must reject accuracy < 70 even if LLM returns passed=true"
+    );
+    let rev = loaded
+        .latest_review_result
+        .as_ref()
+        .expect("review result recorded");
+    assert!(!rev.passed);
+    assert!(
+        loaded.trace.iter().any(|e| {
+            e.kind == TraceKind::StatusChange
+                && e.title == "Quality Review FAIL -> Returned to To-Do"
+        }),
+        "expected Quality Review FAIL to return ticket to To-Do for rework"
+    );
+}
+
+#[test]
+fn kanban_config_persists_decision_model_and_stores_gemini_key_privately() {
+    use freehand_gui::research::DecisionModelMode;
+
+    let tmp = tempdir().unwrap();
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let mut cfg = store.config();
+    cfg.decision_model_mode = DecisionModelMode::Gemini;
+    cfg.gemini_decision_model = "gemini-2.5-flash".into();
+    store.update_config(cfg).unwrap();
+
+    assert!(!store.has_saved_gemini_api_key());
+    store.save_gemini_api_key("AIzaTestSecretKey123").unwrap();
+    assert!(store.has_saved_gemini_api_key());
+    assert_eq!(
+        store.resolve_gemini_api_key().as_deref(),
+        Some("AIzaTestSecretKey123")
+    );
+
+    // Ensure key is NOT stored in plaintext config.json
+    let cfg_json = std::fs::read_to_string(tmp.path().join("kanban").join("config.json")).unwrap();
+    assert!(
+        !cfg_json.contains("AIzaTestSecretKey123"),
+        "Gemini API key must never be written into config.json"
+    );
+
+    // Reload store from disk and verify config + auth persistence
+    let reopened = BoardStore::open(tmp.path()).unwrap();
+    let reloaded_cfg = reopened.config();
+    assert_eq!(reloaded_cfg.decision_model_mode, DecisionModelMode::Gemini);
+    assert_eq!(reloaded_cfg.gemini_decision_model, "gemini-2.5-flash");
+    assert_eq!(
+        reopened.resolve_gemini_api_key().as_deref(),
+        Some("AIzaTestSecretKey123")
+    );
+
+    // Clear key
+    reopened.save_gemini_api_key("").unwrap();
+    assert!(!reopened.has_saved_gemini_api_key());
+}
+
 
 
 

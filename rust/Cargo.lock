@@ -1635,6 +1635,7 @@ dependencies = [
 name = "freehand-gui"
 version = "0.1.6"
 dependencies = [
+ "flate2",
  "freehand-adapters",
  "freehand-core",
  "freehand-engine",
@@ -1642,6 +1643,8 @@ dependencies = [
  "gpui_platform",
  "grit-core",
  "libc",
+ "roxmltree",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

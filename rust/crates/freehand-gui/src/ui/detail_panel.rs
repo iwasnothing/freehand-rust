@@ -53,6 +53,7 @@ pub enum TraceFilter {
     Plans,
     Steps,
     Tools,
+    SagSearch,
     Tests,
     Reviews,
     Memory,
@@ -60,11 +61,12 @@ pub enum TraceFilter {
 }
 
 impl TraceFilter {
-    pub const ALL: [TraceFilter; 8] = [
+    pub const ALL: [TraceFilter; 9] = [
         TraceFilter::All,
         TraceFilter::Plans,
         TraceFilter::Steps,
         TraceFilter::Tools,
+        TraceFilter::SagSearch,
         TraceFilter::Tests,
         TraceFilter::Reviews,
         TraceFilter::Memory,
@@ -77,6 +79,7 @@ impl TraceFilter {
             TraceFilter::Plans => "Plans",
             TraceFilter::Steps => "Steps",
             TraceFilter::Tools => "Bash",
+            TraceFilter::SagSearch => "SAG2",
             TraceFilter::Tests => "Tests",
             TraceFilter::Reviews => "Reviews",
             TraceFilter::Memory => "Memory",
@@ -90,6 +93,7 @@ impl TraceFilter {
             TraceFilter::Plans => matches!(kind, TraceKind::Plan),
             TraceFilter::Steps => matches!(kind, TraceKind::Step | TraceKind::StatusChange),
             TraceFilter::Tools => matches!(kind, TraceKind::ToolCall | TraceKind::ToolOutput),
+            TraceFilter::SagSearch => matches!(kind, TraceKind::SagSearch),
             TraceFilter::Tests => matches!(kind, TraceKind::TestRun),
             TraceFilter::Reviews => matches!(
                 kind,
@@ -332,6 +336,38 @@ pub fn render_detail_panel(
                                                         .child(lbl),
                                                 )
                                             })
+                                        })
+                                        .when_some(ticket.research_config(), |row, research| {
+                                            let paths_badge = format!(
+                                                "📚 {} → {}",
+                                                research.source_docs_subfolder,
+                                                research.output_folder
+                                            );
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgba(0xa855f722))
+                                                    .border_1()
+                                                    .border_color(rgba(0xa855f766))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xd8b4fe))
+                                                    .child("🔬 Research"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgba(0xa855f714))
+                                                    .border_1()
+                                                    .border_color(rgba(0xa855f744))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xe9d5ff))
+                                                    .child(paths_badge),
+                                            )
                                         })
                                         .child(
                                             div()
@@ -588,7 +624,12 @@ pub fn render_detail_panel(
                                 || ticket
                                     .coding_config()
                                     .is_some_and(|c| c.run_all_tests);
-                            this.child(render_live_pipeline_stepper(stage, show_clone, show_tests))
+                            this.child(render_live_pipeline_stepper(
+                                stage,
+                                ticket.is_research(),
+                                show_clone,
+                                show_tests,
+                            ))
                         })
                         // Blocked Banner (rendered Markdown)
                         .when_some(ticket.blocked_reason.clone(), |this, reason| {
@@ -715,7 +756,9 @@ fn render_overview_tab(
     let has_outcome = !ticket.artifacts.is_empty()
         || ticket.completion_summary.is_some()
         || ticket.latest_review_result.is_some()
-        || ticket.latest_test_evaluation.is_some();
+        || ticket.latest_test_evaluation.is_some()
+        || ticket.latest_research_quality.is_some()
+        || ticket.latest_research_metrics.is_some();
 
     div()
         .relative()
@@ -896,6 +939,147 @@ fn render_overview_tab(
                                     ),
                             )
                         })
+                        // Research Quality Evaluation Scorecard (Relevancy, Completeness, Accuracy, optional Format)
+                        .when_some(ticket.latest_research_quality.as_ref(), |body, q| {
+                            let threshold = ticket
+                                .research_config()
+                                .map(|c| c.min_quality_score)
+                                .unwrap_or(crate::research::DEFAULT_MIN_QUALITY_SCORE);
+                            let overall_color = if q.passed { 0x34d399 } else { 0xf87171 };
+                            body.child(
+                                div()
+                                    .when(has_artifacts || has_tests, |d| {
+                                        d.pt_2p5().border_t_1().border_color(rgb(0x334155))
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xd8b4fe))
+                                                    .child(format!(
+                                                        "📊 Research Quality Scorecard — Iter {} (min ≥ {threshold})",
+                                                        q.iteration
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(if q.passed {
+                                                        rgba(0x10b98122)
+                                                    } else {
+                                                        rgba(0xef444422)
+                                                    })
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(overall_color))
+                                                    .child(if q.passed { "PASS" } else { "FAIL" }),
+                                            ),
+                                    )
+                                    .child(score_bar_row(
+                                        "Content Relevancy",
+                                        q.relevancy,
+                                        threshold,
+                                        &q.relevancy_notes,
+                                    ))
+                                    .child(score_bar_row(
+                                        "Completeness",
+                                        q.completeness,
+                                        threshold,
+                                        &q.completeness_notes,
+                                    ))
+                                    .child(score_bar_row(
+                                        "Accuracy",
+                                        q.accuracy,
+                                        threshold,
+                                        &q.accuracy_notes,
+                                    ))
+                                    .when_some(q.format_adherence, |d, fscore| {
+                                        d.child(score_bar_row(
+                                            "Format Adherence",
+                                            fscore,
+                                            threshold,
+                                            &q.format_notes,
+                                        ))
+                                    }),
+                            )
+                        })
+                        // SAG v2 Ingestion & Retrieval Telemetry Strip
+                        .when_some(ticket.latest_research_metrics.as_ref(), |body, m| {
+                            body.child(
+                                div()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(rgb(0x1e293b))
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(rgb(0x0b1222))
+                                    .border_1()
+                                    .border_color(rgba(0xa855f744))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xc4b5fd))
+                                                    .child("🔬 Agentic SAG v2 Telemetry"),
+                                            )
+                                            .when_some(m.report_rel_path.clone(), |d, path| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x6ee7b7))
+                                                        .child(format!("Report: {path}")),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_3()
+                                            .text_xs()
+                                            .text_color(rgb(0xcbd5e1))
+                                            .child(format!(
+                                                "Docs: {} ({} converted)",
+                                                m.docs_ingested, m.docs_converted
+                                            ))
+                                            .child(format!("Passages: {}", m.passages_indexed))
+                                            .child(format!("SAG2 Calls: {}", m.tool_calls_used))
+                                            .child(format!(
+                                                "Verified: {}",
+                                                m.verified_passages_count
+                                            ))
+                                            .when(m.hallucinated_ids_dropped > 0, |r| {
+                                                r.child(
+                                                    div()
+                                                        .text_color(rgb(0xfbbf24))
+                                                        .child(format!(
+                                                            "Hallucinated IDs dropped: {}",
+                                                            m.hallucinated_ids_dropped
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                        })
                         // Full Independent Review Verdict (untruncated Markdown)
                         .when_some(ticket.latest_review_result.as_ref(), |body, review| {
                             let rev_color = if review.passed { 0x34d399 } else { 0xf87171 };
@@ -976,14 +1160,21 @@ fn render_overview_tab(
         .child(collapsible_card(
             "brief-card",
             "Brief & Acceptance Criteria",
-            ticket.coding_config().map(|c| {
-                match c.effective_language() {
+            ticket
+                .coding_config()
+                .map(|c| match c.effective_language() {
                     Some(lang) => format!("Coding • {}", lang.short_label()),
                     None => "Coding".to_string(),
-                }
-            }),
+                })
+                .or_else(|| ticket.research_config().map(|_| "Research • SAG v2".to_string())),
             &brief_summary,
-            if ticket.is_coding() { 0x10b981 } else { 0x94a3b8 },
+            if ticket.is_coding() {
+                0x10b981
+            } else if ticket.is_research() {
+                0xa855f7
+            } else {
+                0x94a3b8
+            },
             panel.brief_expanded,
             cx.listener(|app, _, _, cx| app.toggle_brief_expanded(cx)),
             || {
@@ -1045,6 +1236,61 @@ fn render_overview_tab(
                                         .text_color(rgb(0xcbd5e1))
                                         .child(format!(
                                             "Language: {lang_label}  •  Evaluation: {eval_label}"
+                                        )),
+                                ),
+                        )
+                    })
+                    .when_some(ticket.research_config(), |body, research| {
+                        let out_target = format!(
+                            "{}/{}",
+                            research.output_folder.trim_end_matches('/'),
+                            research
+                                .output_filename
+                                .as_deref()
+                                .unwrap_or("(auto-named from objective)")
+                        );
+                        let tmpl_label = match research.sample_template.as_ref() {
+                            Some(t) if research.match_sample_format => format!(
+                                "{} ({} headings • format matching ON)",
+                                t.file_name,
+                                t.outline_headings.len()
+                            ),
+                            Some(t) => format!("{} (attached • format matching OFF)", t.file_name),
+                            None => "None".to_string(),
+                        };
+                        body.child(
+                            div()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(rgb(0x0f172a))
+                                .border_1()
+                                .border_color(rgba(0xa855f755))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xd8b4fe))
+                                        .child("🔬 Research Ticket Configuration (Agentic SAG v2)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child(format!(
+                                            "Source Docs: {}  •  Output: {}",
+                                            research.source_docs_subfolder, out_target
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child(format!(
+                                            "Sample Template: {tmpl_label}  •  Min Quality: {}/100",
+                                            research.min_quality_score
                                         )),
                                 ),
                         )
@@ -1718,6 +1964,12 @@ fn render_trace_tab(
             .trace
             .iter()
             .any(|e| matches!(e.kind, TraceKind::TestRun));
+    let show_sag2_filter = ticket.is_research()
+        || panel.trace_filter == TraceFilter::SagSearch
+        || ticket
+            .trace
+            .iter()
+            .any(|e| matches!(e.kind, TraceKind::SagSearch));
 
     div()
         .flex_1()
@@ -1739,6 +1991,7 @@ fn render_trace_tab(
                     TraceFilter::ALL
                         .into_iter()
                         .filter(|f| *f != TraceFilter::Tests || show_tests_filter)
+                        .filter(|f| *f != TraceFilter::SagSearch || show_sag2_filter)
                         .enumerate()
                         .map(|(i, f)| {
                         let active = panel.trace_filter == f;
@@ -2267,20 +2520,30 @@ fn render_trace_card(
 
 fn render_live_pipeline_stepper(
     active: RunStage,
+    is_research: bool,
     show_clone: bool,
     show_tests: bool,
 ) -> impl IntoElement {
     let mut steps: Vec<(usize, &'static str)> = Vec::with_capacity(6);
-    if show_clone {
-        steps.push((RunStage::Cloning.step_index(), "Clone"));
+    if is_research {
+        steps.push((RunStage::Ingesting.step_index(), "Ingest"));
+        steps.push((RunStage::Planning.step_index(), "Plan"));
+        steps.push((RunStage::Retrieving.step_index(), "Retrieve"));
+        steps.push((RunStage::Drafting.step_index(), "Write"));
+        steps.push((RunStage::SelfReviewing.step_index(), "Evaluate"));
+        steps.push((RunStage::AgentReviewing.step_index(), "Review"));
+    } else {
+        if show_clone {
+            steps.push((RunStage::Cloning.step_index(), "Clone"));
+        }
+        steps.push((RunStage::Planning.step_index(), "Plan"));
+        steps.push((RunStage::Executing.step_index(), "Execute"));
+        if show_tests {
+            steps.push((RunStage::Testing.step_index(), "Tests"));
+        }
+        steps.push((RunStage::SelfReviewing.step_index(), "Self-Review"));
+        steps.push((RunStage::AgentReviewing.step_index(), "Review"));
     }
-    steps.push((RunStage::Planning.step_index(), "Plan"));
-    steps.push((RunStage::Executing.step_index(), "Execute"));
-    if show_tests {
-        steps.push((RunStage::Testing.step_index(), "Tests"));
-    }
-    steps.push((RunStage::SelfReviewing.step_index(), "Self-Review"));
-    steps.push((RunStage::AgentReviewing.step_index(), "Review"));
 
     let active_idx = active.step_index();
     let total = steps.len();
@@ -2362,6 +2625,65 @@ fn render_live_pipeline_stepper(
                 .text_color(rgb(0x7dd3fc))
                 .child(active.label()),
         )
+}
+
+fn score_bar_row(label: &'static str, score: u8, threshold: u8, note: &str) -> impl IntoElement {
+    let clamped = score.min(100);
+    let color = if clamped >= threshold {
+        0x34d399
+    } else if clamped >= 50 {
+        0xfbbf24
+    } else {
+        0xf87171
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xe2e8f0))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(color))
+                        .child(format!("{clamped}/100")),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(6.0))
+                .rounded_full()
+                .bg(rgb(0x1e293b))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(clamped as f32 / 100.0))
+                        .rounded_full()
+                        .bg(rgb(color)),
+                ),
+        )
+        .when(!note.trim().is_empty(), |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(note.trim().to_string()),
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]

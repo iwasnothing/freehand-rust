@@ -479,6 +479,77 @@ pub fn coding_best_practice_presets(language: Option<ProgrammingLanguage>) -> Ve
     skills
 }
 
+/// Returns `true` if `skill_id` is a built-in Research preset skill.
+pub fn is_research_preset(skill_id: &str) -> bool {
+    skill_id.starts_with("preset:research-")
+}
+
+/// Returns the default Research preset skill auto-loaded when creating a Research ticket.
+pub fn default_research_skill() -> InstalledSkill {
+    make_preset(
+        "research-grounded-synthesis",
+        "Grounded Citation Synthesis",
+        "Strict golden-source grounding, inline [P-xxxx] passage citations, conflict tracking, and zero unsupported claims.",
+        "Research",
+        "\
+# Grounded Citation & Synthesis Skill
+
+- **Golden-Source Grounding**: Base every factual claim, metric, date, and recommendation strictly on verified passages retrieved from the SAG2 database.
+- **Inline Citations**: Cite supporting passages inline using `[P-xxxx | filename]` so reviewers can verify every statement directly against the golden source.
+- **Gap & Conflict Honesty**: Explicitly call out missing evidence or contradictions across source documents instead of inventing or assuming facts.
+- **Clarity & Precision**: Preserve exact terminology, units, and quantitative figures from the source passages.",
+    )
+}
+
+/// Returns curated Research report preset skills (auto-loaded Grounded Citation first).
+pub fn research_preset_skills() -> Vec<InstalledSkill> {
+    let mut skills = vec![
+        default_research_skill(),
+        make_preset(
+            "research-executive-report",
+            "Executive Research Report",
+            "Decision-ready executive summary, key findings table, evidence-backed sections, recommendations, and references.",
+            "Research",
+            "\
+# Executive Research Report Skill
+
+- Open with a concise **Executive Summary** stating the objective, top takeaways, and overall confidence level.
+- Organize body sections around decision questions with Markdown tables summarizing comparative evidence or key metrics.
+- Conclude with prioritized, actionable **Recommendations** and a **References** list mapping citations back to golden-source files.",
+        ),
+        make_preset(
+            "research-comparative-analysis",
+            "Comparative Matrix Analysis",
+            "Structured side-by-side comparison tables, evaluation rubrics, pros/cons, and trade-off syntheses.",
+            "Research",
+            "\
+# Comparative & Matrix Analysis Skill
+
+- Define consistent evaluation criteria derived from the ticket's objective and content details.
+- Present a side-by-side Markdown comparison matrix citing `[P-xxxx]` passages for each cell/claim.
+- Explicitly highlight trade-offs, blind spots, and conditions under which each option excels.",
+        ),
+        make_preset(
+            "research-technical-deep-dive",
+            "Technical Deep-Dive Report",
+            "Architecture/mechanism breakdown, quantitative extraction, edge cases, and complete source appendix.",
+            "Research",
+            "\
+# Technical Deep-Dive Report Skill
+
+- Break down mechanisms, data flows, constraints, and quantitative measurements in precise technical prose.
+- Include exact parameters, thresholds, schemas, or formulas quoted accurately from verified source passages.
+- Append a structured **Source Evidence Index** summarizing which golden-source documents support each section.",
+        ),
+    ];
+    for base in preset_skills() {
+        if matches!(base.id.as_str(), "preset:technical-docs") {
+            skills.push(base);
+        }
+    }
+    skills
+}
+
 /// Returns the preset skill library appropriate for the chosen `TaskType` and programming language.
 pub fn preset_skills_for_task(
     task_type: TaskType,
@@ -486,6 +557,7 @@ pub fn preset_skills_for_task(
 ) -> Vec<InstalledSkill> {
     match task_type {
         TaskType::Coding => coding_best_practice_presets(language),
+        TaskType::Research => research_preset_skills(),
         TaskType::General => preset_skills(),
     }
 }

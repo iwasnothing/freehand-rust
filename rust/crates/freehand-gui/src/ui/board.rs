@@ -5,10 +5,14 @@ use crate::coding::{
 };
 use crate::memory::{ExplorerScopeFilter, ExplorerTypeFilter};
 use crate::model::{now_ms, BoardSnapshot, BoardStore, Column, NewTicketInput, Ticket};
+use crate::research::{
+    load_sample_report_template, relativize_to_workspace, DecisionModelMode,
+    ResearchTicketConfig,
+};
 use crate::scrum_master::ScrumMasterHandle;
 use crate::skills::{
-    default_coding_skill_for_language, discover_workspace_skills, is_language_best_practice_preset,
-    load_skills_from_path, InstalledSkill,
+    default_coding_skill_for_language, default_research_skill, discover_workspace_skills,
+    is_language_best_practice_preset, is_research_preset, load_skills_from_path, InstalledSkill,
 };
 use crate::ui::config_modal::{render_config_modal, ConfigModalState};
 use crate::ui::detail_panel::{
@@ -289,21 +293,117 @@ impl KanbanApp {
             modal.skill_search.update(cx, |i, cx| {
                 i.set_placeholder(skill_search_placeholder_for(task_type), cx)
             });
-            if task_type == TaskType::General {
-                modal.gh_picker_open = false;
-                modal.clone_error = None;
-                modal
-                    .skills
-                    .retain(|s| !is_language_best_practice_preset(&s.id));
-                modal.skill_notice = None;
-            } else {
-                let ws_raw = modal.workspace.read(cx).text();
-                let ws_path = PathBuf::from(ws_raw.trim());
-                if ws_path.is_dir() {
-                    modal.detected_language = detect_workspace_language(&ws_path);
+            match task_type {
+                TaskType::General => {
+                    modal.gh_picker_open = false;
+                    modal.clone_error = None;
+                    modal.skills.retain(|s| {
+                        !is_language_best_practice_preset(&s.id) && !is_research_preset(&s.id)
+                    });
+                    modal.skill_notice = None;
                 }
-                Self::sync_coding_language_skill(modal);
+                TaskType::Coding => {
+                    modal.skills.retain(|s| !is_research_preset(&s.id));
+                    let ws_raw = modal.workspace.read(cx).text();
+                    let ws_path = PathBuf::from(ws_raw.trim());
+                    if ws_path.is_dir() {
+                        modal.detected_language = detect_workspace_language(&ws_path);
+                    }
+                    Self::sync_coding_language_skill(modal);
+                }
+                TaskType::Research => {
+                    modal.gh_picker_open = false;
+                    modal.clone_error = None;
+                    modal
+                        .skills
+                        .retain(|s| !is_language_best_practice_preset(&s.id));
+                    let research_skill = default_research_skill();
+                    if !modal.skills.iter().any(|s| s.id == research_skill.id) {
+                        modal.skill_notice = Some(format!(
+                            "Auto-loaded {} preset for Research tickets.",
+                            research_skill.name
+                        ));
+                        modal.skills.insert(0, research_skill);
+                    } else {
+                        modal.skill_notice = Some(format!(
+                            "✓ {} already installed (kept, no duplicate).",
+                            research_skill.name
+                        ));
+                    }
+                }
             }
+            cx.notify();
+        }
+    }
+
+    pub fn set_research_source_folder(
+        &mut self,
+        workspace_root: &std::path::Path,
+        selected: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            let rel = relativize_to_workspace(workspace_root, &selected);
+            modal
+                .source_docs_subfolder
+                .update(cx, |i, cx| i.set_text(rel, cx));
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_research_output_folder(
+        &mut self,
+        workspace_root: &std::path::Path,
+        selected: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            let rel = relativize_to_workspace(workspace_root, &selected);
+            modal
+                .output_folder
+                .update(cx, |i, cx| i.set_text(rel, cx));
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn upload_sample_report_template(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            match load_sample_report_template(&path) {
+                Ok(tmpl) => {
+                    modal.template_error = None;
+                    modal.match_sample_format = true;
+                    modal.sample_template = Some(tmpl);
+                }
+                Err(err) => {
+                    modal.template_error = Some(err);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn clear_sample_report_template(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.sample_template = None;
+            modal.match_sample_format = false;
+            modal.sample_template_preview_open = false;
+            modal.template_error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_match_sample_format(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.match_sample_format = !modal.match_sample_format;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_sample_template_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.sample_template_preview_open = !modal.sample_template_preview_open;
             cx.notify();
         }
     }
@@ -650,6 +750,64 @@ impl KanbanApp {
         }))
     }
 
+    fn build_research_config_from_modal(
+        modal: &CreateTicketModalState,
+        workspace_dir: &std::path::Path,
+        cx: &Context<Self>,
+    ) -> Result<Option<ResearchTicketConfig>, String> {
+        if modal.task_type != TaskType::Research {
+            return Ok(None);
+        }
+        let source_raw = modal.source_docs_subfolder.read(cx).text();
+        let output_raw = modal.output_folder.read(cx).text();
+        let file_raw = modal.output_filename.read(cx).text();
+
+        let source_docs_subfolder = source_raw.trim().to_string();
+        let output_folder = output_raw.trim().to_string();
+        if source_docs_subfolder.is_empty() {
+            return Err("Source docs subfolder is required for Research tickets.".into());
+        }
+        if output_folder.is_empty() {
+            return Err("Output report folder is required for Research tickets.".into());
+        }
+        let summary = crate::research::scan_source_docs_summary(
+            workspace_dir,
+            &source_docs_subfolder,
+            Some(&output_folder),
+        );
+        if !summary.exists {
+            let resolved =
+                crate::research::resolve_workspace_subdir(workspace_dir, &source_docs_subfolder);
+            return Err(format!(
+                "Source docs subfolder does not exist: {}",
+                resolved.display()
+            ));
+        }
+        if summary.total_supported() == 0 {
+            return Err(
+                "Source docs subfolder contains no supported documents (.md, .txt, .pdf, .docx, .csv, .html)."
+                    .into(),
+            );
+        }
+        let output_filename = if file_raw.trim().is_empty() {
+            None
+        } else {
+            let mut s = file_raw.trim().to_string();
+            if !s.to_lowercase().ends_with(".md") {
+                s.push_str(".md");
+            }
+            Some(s)
+        };
+        Ok(Some(ResearchTicketConfig {
+            source_docs_subfolder,
+            output_folder,
+            output_filename,
+            sample_template: modal.sample_template.clone(),
+            match_sample_format: modal.sample_template.is_some() && modal.match_sample_format,
+            min_quality_score: crate::research::DEFAULT_MIN_QUALITY_SCORE,
+        }))
+    }
+
     pub fn submit_create_ticket(&mut self, cx: &mut Context<Self>) {
         let Some(modal) = self.create_modal.as_ref() else {
             return;
@@ -692,7 +850,19 @@ impl KanbanApp {
             return;
         }
 
-        match self.store.create_ticket_with_options(
+        let research = match Self::build_research_config_from_modal(modal, &workspace_dir, cx) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(m) = self.create_modal.as_mut() {
+                    m.error = Some(err);
+                    m.scroll_handle.scroll_to_bottom();
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        match self.store.create_ticket_full(
             NewTicketInput {
                 objective,
                 description,
@@ -701,6 +871,7 @@ impl KanbanApp {
             },
             task_type,
             coding,
+            research,
             skills,
         ) {
             Ok(_) => {
@@ -740,6 +911,25 @@ impl KanbanApp {
         let skills = modal.skills.clone();
         let task_type = modal.task_type;
         let coding = Self::build_coding_config_from_modal(modal, cx).ok().flatten();
+        let research = if task_type == TaskType::Research {
+            let src = modal.source_docs_subfolder.read(cx).text();
+            let out = modal.output_folder.read(cx).text();
+            let fname = modal.output_filename.read(cx).text();
+            Some(ResearchTicketConfig {
+                source_docs_subfolder: src.trim().to_string(),
+                output_folder: out.trim().to_string(),
+                output_filename: if fname.trim().is_empty() {
+                    None
+                } else {
+                    Some(fname.trim().to_string())
+                },
+                sample_template: modal.sample_template.clone(),
+                match_sample_format: modal.sample_template.is_some() && modal.match_sample_format,
+                min_quality_score: crate::research::DEFAULT_MIN_QUALITY_SCORE,
+            })
+        } else {
+            None
+        };
 
         let seq = {
             let m = self.create_modal.as_mut().unwrap();
@@ -758,6 +948,7 @@ impl KanbanApp {
             skills,
             task_type,
             coding,
+            research,
         });
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -805,9 +996,24 @@ impl KanbanApp {
         self.detail_panel = None;
         self.memory_explorer = None;
         let cfg = self.store.config();
-        self.config_modal = Some(ConfigModalState::from_config(&cfg, cx));
+        let gemini_key_saved = self.store.has_saved_gemini_api_key();
+        let env_name = cfg
+            .gemini_api_key_env
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("GEMINI_API_KEY");
+        let gemini_env_present = std::env::var(env_name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        self.config_modal = Some(ConfigModalState::from_config(
+            &cfg,
+            gemini_key_saved,
+            gemini_env_present,
+            cx,
+        ));
         window.focus(&self.focus_handle, cx);
         cx.notify();
+        self.schedule_scrollbar_refresh(cx);
     }
 
     pub fn close_config_modal(&mut self, cx: &mut Context<Self>) {
@@ -818,6 +1024,34 @@ impl KanbanApp {
     pub fn set_config_provider(&mut self, provider: String, cx: &mut Context<Self>) {
         if let Some(modal) = self.config_modal.as_mut() {
             modal.provider = provider;
+        }
+        cx.notify();
+    }
+
+    pub fn set_config_decision_mode(
+        &mut self,
+        mode: DecisionModelMode,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.config_modal.as_mut() {
+            modal.decision_model_mode = mode;
+        }
+        cx.notify();
+    }
+
+    pub fn clear_gemini_api_key(&mut self, cx: &mut Context<Self>) {
+        match self.store.save_gemini_api_key("") {
+            Ok(()) => {
+                if let Some(modal) = self.config_modal.as_mut() {
+                    modal.gemini_key_saved = false;
+                    modal.gemini_api_key_input.update(cx, |i, cx| i.clear(cx));
+                }
+            }
+            Err(err) => {
+                if let Some(modal) = self.config_modal.as_mut() {
+                    modal.error = Some(format!("Failed to clear Gemini key: {err}"));
+                }
+            }
         }
         cx.notify();
     }
@@ -836,6 +1070,15 @@ impl KanbanApp {
         } else {
             Some(key_env.trim().to_string())
         };
+
+        cfg.decision_model_mode = modal.decision_model_mode;
+        let gemini_model_raw = modal.gemini_decision_model.read(cx).text();
+        cfg.gemini_decision_model = if gemini_model_raw.trim().is_empty() {
+            crate::research::DEFAULT_GEMINI_DECISION_MODEL.to_string()
+        } else {
+            gemini_model_raw.trim().to_string()
+        };
+        let gemini_key_raw = modal.gemini_api_key_input.read(cx).text();
 
         let stall_raw = modal.stall_timeout_secs.read(cx).text();
         match stall_raw.trim().parse::<u64>() {
@@ -862,6 +1105,14 @@ impl KanbanApp {
             Ok(v) if v >= 1 => cfg.max_concurrent_agents = v,
             _ => {
                 modal.error = Some("Max concurrent agents must be an integer >= 1.".into());
+                cx.notify();
+                return;
+            }
+        }
+
+        if !gemini_key_raw.trim().is_empty() {
+            if let Err(err) = self.store.save_gemini_api_key(gemini_key_raw.trim()) {
+                modal.error = Some(format!("Failed to save Gemini API key: {err}"));
                 cx.notify();
                 return;
             }
@@ -1275,6 +1526,18 @@ impl KanbanApp {
             .coding_config()
             .and_then(|c| c.repo_display_label())
             .map(|s| truncate_label(&s, 28));
+        let research_badge = if ticket.is_research() {
+            Some("🔬 Research".to_string())
+        } else {
+            None
+        };
+        let research_path_label = ticket.research_config().map(|r| {
+            format!(
+                "📚 {} → {}",
+                truncate_label(&r.source_docs_subfolder, 16),
+                truncate_label(&r.output_folder, 16)
+            )
+        });
 
         div()
             .id(gpui::SharedString::from(format!("card-{tid}")))
@@ -1295,7 +1558,7 @@ impl KanbanApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_detail_panel(tid_click.clone(), window, cx);
             }))
-            // Top row: ID + Coding badge
+            // Top row: ID + Task Type badge
             .child(
                 div()
                     .flex()
@@ -1326,6 +1589,21 @@ impl KanbanApp {
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(rgb(0x6ee7b7))
+                                        .child(badge),
+                                )
+                            })
+                            .when_some(research_badge, |row, badge| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(0xa855f722))
+                                        .border_1()
+                                        .border_color(rgba(0xa855f755))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(0xd8b4fe))
                                         .child(badge),
                                 )
                             }),
@@ -1365,9 +1643,20 @@ impl KanbanApp {
                         .child(format!("🐙 {slug}")),
                 )
             })
-            // Evaluation status pills (Automated Test Suite + Independent Review)
+            // Source -> Output chip for Research tickets
+            .when_some(research_path_label, |this, lbl| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xd8b4fe))
+                        .child(lbl),
+                )
+            })
+            // Evaluation status pills (Automated Test Suite + Research Quality Scores + Independent Review)
             .when(
-                ticket.latest_test_evaluation.is_some() || ticket.latest_review_result.is_some(),
+                ticket.latest_test_evaluation.is_some()
+                    || ticket.latest_research_quality.is_some()
+                    || ticket.latest_review_result.is_some(),
                 |this| {
                     this.child(
                         div()
@@ -1391,6 +1680,29 @@ impl KanbanApp {
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(fg)
                                         .child(label),
+                                )
+                            })
+                            .when_some(ticket.latest_research_quality.as_ref(), |row, q| {
+                                let (bg, fg) = if q.passed {
+                                    (rgba(0xa855f722), rgb(0xd8b4fe))
+                                } else {
+                                    (rgba(0xef444422), rgb(0xfca5a5))
+                                };
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(bg)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(format!(
+                                            "📊 Rel {} • Comp {} • Acc {}",
+                                            q.relevancy,
+                                            q.completeness,
+                                            q.accuracy
+                                        )),
                                 )
                             })
                             .when_some(ticket.latest_review_result.as_ref(), |row, review| {
@@ -1822,7 +2134,14 @@ impl Render for KanbanApp {
             )
             // Overlays / Modals
             .when_some(self.create_modal.as_ref(), |this, modal| {
-                this.child(render_create_ticket_modal(modal, cx))
+                let gemini_key_ready = self.store.resolve_gemini_api_key().is_some();
+                this.child(render_create_ticket_modal(
+                    modal,
+                    cfg.decision_model_mode,
+                    &cfg.gemini_decision_model,
+                    gemini_key_ready,
+                    cx,
+                ))
             })
             .when_some(self.config_modal.as_ref(), |this, modal| {
                 this.child(render_config_modal(modal, cx))
