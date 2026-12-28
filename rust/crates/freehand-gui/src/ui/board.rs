@@ -408,6 +408,73 @@ impl KanbanApp {
         }
     }
 
+    pub fn import_research_source_url(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        if modal.importing_url {
+            return;
+        }
+        let url = modal.source_url_input.read(cx).text().trim().to_string();
+        if url.is_empty() {
+            modal.url_import_error = Some("Enter an http:// or https:// URL first.".into());
+            cx.notify();
+            return;
+        }
+        let ws_raw = modal.workspace.read(cx).text();
+        let ws_path = PathBuf::from(ws_raw.trim());
+        if let Err(err) = validate_workspace_input(&ws_raw, false) {
+            modal.url_import_error = Some(err);
+            cx.notify();
+            return;
+        }
+        let source_sub = modal.source_docs_subfolder.read(cx).text().trim().to_string();
+        if source_sub.is_empty() {
+            modal.url_import_error = Some("Enter a Source Docs Subfolder first.".into());
+            cx.notify();
+            return;
+        }
+
+        modal.importing_url = true;
+        modal.url_import_error = None;
+        modal.url_import_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::research::import_source_url_to_folder(&ws_path, &source_sub, &url)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(modal) = app.create_modal.as_mut() {
+                    modal.importing_url = false;
+                    match res {
+                        Ok(imported) => {
+                            let kb = (imported.bytes as f64 / 1024.0).max(0.1);
+                            let mut note = format!(
+                                "✓ Downloaded {} ({:.1} KB) into {}",
+                                imported.file_name, kb, imported.rel_path
+                            );
+                            if let Some(hint) = imported.shallow_html_hint {
+                                note.push_str(&format!(" — ⚠ {hint}"));
+                            }
+                            modal.url_import_notice = Some(note);
+                            modal.url_import_error = None;
+                            modal.source_url_input.update(cx, |i, cx| i.clear(cx));
+                        }
+                        Err(err) => {
+                            modal.url_import_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn set_create_coding_language(
         &mut self,
         lang: ProgrammingLanguage,
@@ -1337,6 +1404,43 @@ impl KanbanApp {
         }
     }
 
+    pub fn toggle_scorecard_notes(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.scorecard_notes_expanded = !panel.scorecard_notes_expanded;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_detail_file_preview(
+        &mut self,
+        workspace_dir: PathBuf,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            if panel.preview_file_rel_path.as_deref() == Some(rel_path.as_str()) {
+                panel.preview_file_rel_path = None;
+                panel.preview_file_content = None;
+                cx.notify();
+                return;
+            }
+            let loaded = crate::research::load_workspace_file_preview(&workspace_dir, &rel_path);
+            panel.preview_file_rel_path = Some(rel_path);
+            panel.preview_file_content = Some(loaded);
+            panel.preview_scroll = gpui::ScrollHandle::new();
+            cx.notify();
+        }
+        self.schedule_scrollbar_refresh(cx);
+    }
+
+    pub fn close_detail_file_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.preview_file_rel_path = None;
+            panel.preview_file_content = None;
+            cx.notify();
+        }
+    }
+
     pub fn toggle_detail_skill(&mut self, skill_id: String, cx: &mut Context<Self>) {
         if let Some(panel) = self.detail_panel.as_mut() {
             if panel.expanded_skill_id.as_deref() == Some(skill_id.as_str()) {
@@ -1502,18 +1606,44 @@ impl KanbanApp {
             .unwrap_or_else(|| ticket.workspace_dir.to_string_lossy().to_string());
         let accent = rgb(ticket.column.accent_hex());
 
+        let max_iters = self.snapshot.config.max_iterations.max(1);
         let live_stage_strip = if ticket.active_stage.is_some() || ticket.last_heartbeat_ms.is_some() {
             let stage_text = ticket
                 .active_stage
                 .map(|s| s.short_label())
                 .unwrap_or("Working");
-            let age_suffix = ticket.last_heartbeat_ms.map(|hb| {
-                let elapsed_s = now_ms().saturating_sub(hb) / 1_000;
-                format!(" • {elapsed_s}s")
-            });
+            let iter_prefix = if ticket.current_iteration > 0 {
+                format!("Iter {}/{max_iters} • ", ticket.current_iteration)
+            } else {
+                String::new()
+            };
+            let detail_suffix = ticket
+                .active_stage_detail
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
+            let elapsed_ms = ticket
+                .active_run_started_ms
+                .map(|start| {
+                    ticket
+                        .total_duration_ms
+                        .saturating_add(now_ms().saturating_sub(start))
+                })
+                .or_else(|| {
+                    ticket
+                        .last_heartbeat_ms
+                        .map(|hb| now_ms().saturating_sub(hb))
+                })
+                .unwrap_or(0);
+            let elapsed_s = elapsed_ms / 1_000;
+            let time_str = if elapsed_s >= 60 {
+                format!("{}m {:02}s", elapsed_s / 60, elapsed_s % 60)
+            } else {
+                format!("{elapsed_s}s")
+            };
             Some(format!(
-                "● {stage_text}{}",
-                age_suffix.unwrap_or_default()
+                "● {iter_prefix}{stage_text}{detail_suffix} • {time_str}"
             ))
         } else {
             None

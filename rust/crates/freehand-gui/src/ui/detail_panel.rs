@@ -119,6 +119,10 @@ pub struct DetailPanelState {
     pub brief_expanded: bool,
     pub plan_expanded: bool,
     pub gap_expanded: bool,
+    pub scorecard_notes_expanded: bool,
+    pub preview_file_rel_path: Option<String>,
+    pub preview_file_content: Option<Result<crate::research::FilePreviewContent, String>>,
+    pub preview_scroll: ScrollHandle,
     pub expanded_skill_id: Option<String>,
     pub expanded_traces: HashSet<usize>,
     pub expanded_chat_tools: HashSet<String>,
@@ -175,6 +179,10 @@ impl DetailPanelState {
             ),
             plan_expanded: false,
             gap_expanded: false,
+            scorecard_notes_expanded: false,
+            preview_file_rel_path: None,
+            preview_file_content: None,
+            preview_scroll: ScrollHandle::new(),
             expanded_skill_id: None,
             expanded_traces: HashSet::new(),
             expanded_chat_tools: HashSet::new(),
@@ -526,13 +534,19 @@ pub fn render_detail_panel(
                             } else {
                                 format!("Iter {}", ticket.current_iteration)
                             };
-                            let iter_sub = if let Some(stage) = ticket.active_stage {
-                                stage.label()
+                            let iter_sub_owned = if let Some(stage) = ticket.active_stage {
+                                match ticket.active_stage_detail.as_deref() {
+                                    Some(detail) if !detail.is_empty() => {
+                                        format!("{} • {detail}", stage.label())
+                                    }
+                                    _ => stage.label().to_string(),
+                                }
                             } else if ticket.active_run_id.is_some() {
-                                "Agent running"
+                                "Agent running".to_string()
                             } else {
-                                ticket.column.label()
+                                ticket.column.label().to_string()
                             };
+                            let iter_sub = iter_sub_owned.as_str();
                             let total_tok = ticket.usage.total_tokens();
                             let usage_title = if ticket.usage.cost_known {
                                 "USAGE & COST"
@@ -626,6 +640,7 @@ pub fn render_detail_panel(
                                     .is_some_and(|c| c.run_all_tests);
                             this.child(render_live_pipeline_stepper(
                                 stage,
+                                ticket.active_stage_detail.as_deref(),
                                 ticket.is_research(),
                                 show_clone,
                                 show_tests,
@@ -849,11 +864,93 @@ fn render_overview_tab(
                     let has_tests = ticket.latest_test_evaluation.is_some();
                     let has_review = ticket.latest_review_result.is_some();
                     let has_summary = ticket.completion_summary.is_some();
+                    let report_rel_path = ticket
+                        .latest_research_metrics
+                        .as_ref()
+                        .and_then(|m| m.report_rel_path.clone())
+                        .or_else(|| {
+                            ticket.research_config().map(|r| {
+                                r.resolve_report_rel_path(&ticket.objective)
+                            })
+                        });
+                    let report_exists = report_rel_path
+                        .as_deref()
+                        .is_some_and(|rel| ticket.workspace_dir.join(rel).is_file());
+                    let is_report_preview_open = report_rel_path.as_deref().is_some_and(|rel| {
+                        panel.preview_file_rel_path.as_deref() == Some(rel)
+                    });
                     div()
                         .flex()
                         .flex_col()
                         .gap_3()
-                        // Files Changed chip strip
+                        // Primary In-App Research Report CTA (when generated report exists)
+                        .when(report_exists, |body| {
+                            let rel_for_btn = report_rel_path.clone().unwrap_or_default();
+                            let ws_for_btn = ticket.workspace_dir.clone();
+                            body.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(rgba(0xa855f714))
+                                    .border_1()
+                                    .border_color(rgba(0xa855f755))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xe9d5ff))
+                                            .child(format!("📄 Generated Report: {rel_for_btn}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("toggle-research-report-preview-btn")
+                                            .flex_shrink_0()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(if is_report_preview_open {
+                                                rgb(0x475569)
+                                            } else {
+                                                rgb(0x7c3aed)
+                                            })
+                                            .hover(|s| {
+                                                if is_report_preview_open {
+                                                    s.bg(rgb(0x64748b))
+                                                } else {
+                                                    s.bg(rgb(0x6d28d9))
+                                                }
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .cursor_pointer()
+                                            .child(if is_report_preview_open {
+                                                "▾ Hide Report Preview"
+                                            } else {
+                                                "👁 Read Report In-App"
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    app.toggle_detail_file_preview(
+                                                        ws_for_btn.clone(),
+                                                        rel_for_btn.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                    ),
+                            )
+                        })
+                        // Files Changed chip strip (clickable to preview any file in-app)
                         .when(has_artifacts, |body| {
                             body.child(
                                 div()
@@ -862,20 +959,33 @@ fn render_overview_tab(
                                     .gap_1p5()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x94a3b8))
-                                            .child(format!(
-                                                "Files Changed ({})",
-                                                ticket.artifacts.len()
-                                            )),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x94a3b8))
+                                                    .child(format!(
+                                                        "Files Changed ({})",
+                                                        ticket.artifacts.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x64748b))
+                                                    .child("Click a file to preview in-app"),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .flex_wrap()
                                             .gap_1p5()
-                                            .children(ticket.artifacts.iter().map(|art| {
+                                            .children(ticket.artifacts.iter().enumerate().map(|(ix, art)| {
                                                 let (prefix, bg, fg) = match art.kind {
                                                     ArtifactKind::Created => {
                                                         ("+", rgba(0x10b98122), rgb(0x6ee7b7))
@@ -887,17 +997,183 @@ fn render_overview_tab(
                                                         ("-", rgba(0xef444422), rgb(0xfca5a5))
                                                     }
                                                 };
+                                                let is_previewed = panel
+                                                    .preview_file_rel_path
+                                                    .as_deref()
+                                                    == Some(art.path.as_str());
+                                                let can_preview = art.kind != ArtifactKind::Deleted;
+                                                let ws_click = ticket.workspace_dir.clone();
+                                                let rel_click = art.path.clone();
                                                 div()
+                                                    .id(("artifact-chip", ix))
                                                     .px_2()
                                                     .py_0p5()
                                                     .rounded_sm()
                                                     .bg(bg)
                                                     .border_1()
-                                                    .border_color(rgb(0x334155))
+                                                    .border_color(if is_previewed {
+                                                        rgb(0xf8fafc)
+                                                    } else {
+                                                        rgb(0x334155)
+                                                    })
+                                                    .when(can_preview, |d| {
+                                                        d.hover(|s| s.border_color(rgb(0x7dd3fc)))
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |app, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    app.toggle_detail_file_preview(
+                                                                        ws_click.clone(),
+                                                                        rel_click.clone(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                    })
                                                     .text_xs()
                                                     .text_color(fg)
-                                                    .child(format!("{prefix} {}", art.path))
+                                                    .child(if is_previewed {
+                                                        format!("👁 {prefix} {}", art.path)
+                                                    } else {
+                                                        format!("{prefix} {}", art.path)
+                                                    })
                                             })),
+                                    ),
+                            )
+                        })
+                        // Inline In-App File / Report Preview Viewer
+                        .when_some(panel.preview_file_rel_path.clone(), |body, rel_path| {
+                            let preview_res = panel.preview_file_content.as_ref();
+                            let meta_str = match preview_res {
+                                Some(Ok(p)) => {
+                                    let kb = (p.total_bytes as f64 / 1024.0).max(0.1);
+                                    format!(
+                                        "{} lines • {:.1} KB{}",
+                                        p.line_count,
+                                        kb,
+                                        if p.truncated { " (first 256 KB shown)" } else { "" }
+                                    )
+                                }
+                                _ => String::new(),
+                            };
+                            body.child(
+                                div()
+                                    .rounded_md()
+                                    .bg(rgb(0x020617))
+                                    .border_1()
+                                    .border_color(rgb(0x475569))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .bg(rgb(0x0f172a))
+                                            .border_b_1()
+                                            .border_color(rgb(0x334155))
+                                            .rounded_t_md()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xf8fafc))
+                                                            .child(format!("📄 {rel_path}")),
+                                                    )
+                                                    .when(!meta_str.is_empty(), |r| {
+                                                        r.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_xs()
+                                                                .text_color(rgb(0x94a3b8))
+                                                                .child(meta_str),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("close-file-preview-btn")
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x1e293b))
+                                                    .hover(|s| s.bg(rgb(0x334155)))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xcbd5e1))
+                                                    .cursor_pointer()
+                                                    .child("Hide Preview ✕")
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|app, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            app.close_detail_file_preview(cx);
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .h(px(420.0))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .id("detail-file-preview-scroll")
+                                                    .flex_1()
+                                                    .min_h_0()
+                                                    .w_full()
+                                                    .overflow_y_scroll()
+                                                    .track_scroll(&panel.preview_scroll)
+                                                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                                                    .pl_4()
+                                                    .pr_6()
+                                                    .py_3()
+                                                    .child(match preview_res {
+                                                        Some(Ok(p)) if p.is_markdown => {
+                                                            render_markdown(&p.content)
+                                                                .into_any_element()
+                                                        }
+                                                        Some(Ok(p)) => render_code_box(
+                                                            if p.extension.is_empty() {
+                                                                None
+                                                            } else {
+                                                                Some(&p.extension)
+                                                            },
+                                                            &p.content,
+                                                        )
+                                                        .into_any_element(),
+                                                        Some(Err(err)) => div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0xfca5a5))
+                                                            .child(format!("⚠ {err}"))
+                                                            .into_any_element(),
+                                                        None => div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0x94a3b8))
+                                                            .child("Loading file preview…")
+                                                            .into_any_element(),
+                                                    }),
+                                            )
+                                            .child(render_vertical_scrollbar(
+                                                "file-preview-sb",
+                                                &panel.preview_scroll,
+                                                cx,
+                                            )),
                                     ),
                             )
                         })
@@ -939,13 +1215,18 @@ fn render_overview_tab(
                                     ),
                             )
                         })
-                        // Research Quality Evaluation Scorecard (Relevancy, Completeness, Accuracy, optional Format)
+                        // Research Quality Evaluation Scorecard (bars/scores always visible; detailed notes collapsible)
                         .when_some(ticket.latest_research_quality.as_ref(), |body, q| {
                             let threshold = ticket
                                 .research_config()
                                 .map(|c| c.min_quality_score)
                                 .unwrap_or(crate::research::DEFAULT_MIN_QUALITY_SCORE);
                             let overall_color = if q.passed { 0x34d399 } else { 0xf87171 };
+                            let notes_expanded = panel.scorecard_notes_expanded;
+                            let has_any_notes = !q.relevancy_notes.trim().is_empty()
+                                || !q.completeness_notes.trim().is_empty()
+                                || !q.accuracy_notes.trim().is_empty()
+                                || !q.format_notes.trim().is_empty();
                             body.child(
                                 div()
                                     .when(has_artifacts || has_tests, |d| {
@@ -959,30 +1240,74 @@ fn render_overview_tab(
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .gap_2()
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(0xd8b4fe))
                                                     .child(format!(
-                                                        "📊 Research Quality Scorecard — Iter {} (min ≥ {threshold})",
-                                                        q.iteration
+                                                        "📊 Research Quality Scorecard — Iter {} • Overall {}/100 (min ≥ {threshold})",
+                                                        q.iteration, q.overall
                                                     )),
                                             )
                                             .child(
                                                 div()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(if q.passed {
-                                                        rgba(0x10b98122)
-                                                    } else {
-                                                        rgba(0xef444422)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .when(has_any_notes, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .id("toggle-scorecard-notes-btn")
+                                                                .px_2()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(rgb(0x1e293b))
+                                                                .border_1()
+                                                                .border_color(rgb(0x334155))
+                                                                .hover(|s| {
+                                                                    s.border_color(rgb(0xa855f7))
+                                                                        .text_color(rgb(0xf8fafc))
+                                                                })
+                                                                .text_xs()
+                                                                .text_color(rgb(0xc4b5fd))
+                                                                .cursor_pointer()
+                                                                .child(if notes_expanded {
+                                                                    "▾ Hide detailed notes"
+                                                                } else {
+                                                                    "▸ Detailed notes"
+                                                                })
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|app, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        app.toggle_scorecard_notes(
+                                                                            cx,
+                                                                        );
+                                                                    }),
+                                                                ),
+                                                        )
                                                     })
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(overall_color))
-                                                    .child(if q.passed { "PASS" } else { "FAIL" }),
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .bg(if q.passed {
+                                                                rgba(0x10b98122)
+                                                            } else {
+                                                                rgba(0xef444422)
+                                                            })
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(overall_color))
+                                                            .child(if q.passed {
+                                                                "PASS"
+                                                            } else {
+                                                                "FAIL"
+                                                            }),
+                                                    ),
                                             ),
                                     )
                                     .child(score_bar_row(
@@ -990,18 +1315,21 @@ fn render_overview_tab(
                                         q.relevancy,
                                         threshold,
                                         &q.relevancy_notes,
+                                        notes_expanded,
                                     ))
                                     .child(score_bar_row(
                                         "Completeness",
                                         q.completeness,
                                         threshold,
                                         &q.completeness_notes,
+                                        notes_expanded,
                                     ))
                                     .child(score_bar_row(
                                         "Accuracy",
                                         q.accuracy,
                                         threshold,
                                         &q.accuracy_notes,
+                                        notes_expanded,
                                     ))
                                     .when_some(q.format_adherence, |d, fscore| {
                                         d.child(score_bar_row(
@@ -1009,11 +1337,12 @@ fn render_overview_tab(
                                             fscore,
                                             threshold,
                                             &q.format_notes,
+                                            notes_expanded,
                                         ))
                                     }),
                             )
                         })
-                        // SAG v2 Ingestion & Retrieval Telemetry Strip
+                        // SAG v2 Ingestion & Retrieval Telemetry Strip (+ shallow-corpus guidance banner)
                         .when_some(ticket.latest_research_metrics.as_ref(), |body, m| {
                             body.child(
                                 div()
@@ -1039,14 +1368,30 @@ fn render_overview_tab(
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(0xc4b5fd))
-                                                    .child("🔬 Agentic SAG v2 Telemetry"),
+                                                    .child("🔬 Research Retrieval Telemetry (SAG v2)"),
                                             )
                                             .when_some(m.report_rel_path.clone(), |d, path| {
+                                                let ws_click = ticket.workspace_dir.clone();
+                                                let rel_click = path.clone();
                                                 d.child(
                                                     div()
+                                                        .id("telemetry-open-report-link")
                                                         .text_xs()
                                                         .text_color(rgb(0x6ee7b7))
-                                                        .child(format!("Report: {path}")),
+                                                        .hover(|s| s.text_color(rgb(0xa7f3d0)))
+                                                        .cursor_pointer()
+                                                        .child(format!("📄 {path}"))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |app, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                app.toggle_detail_file_preview(
+                                                                    ws_click.clone(),
+                                                                    rel_click.clone(),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        ),
                                                 )
                                             }),
                                     )
@@ -1062,7 +1407,7 @@ fn render_overview_tab(
                                                 m.docs_ingested, m.docs_converted
                                             ))
                                             .child(format!("Passages: {}", m.passages_indexed))
-                                            .child(format!("SAG2 Calls: {}", m.tool_calls_used))
+                                            .child(format!("Search Calls: {}", m.tool_calls_used))
                                             .child(format!(
                                                 "Verified: {}",
                                                 m.verified_passages_count
@@ -1077,7 +1422,21 @@ fn render_overview_tab(
                                                         )),
                                                 )
                                             }),
-                                    ),
+                                    )
+                                    .when_some(m.shallow_corpus_warning.clone(), |d, warn| {
+                                        d.child(
+                                            div()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(rgba(0xf59e0b1a))
+                                                .border_1()
+                                                .border_color(rgba(0xf59e0b66))
+                                                .text_xs()
+                                                .text_color(rgb(0xfde68a))
+                                                .child(format!("⚠ {warn}")),
+                                        )
+                                    }),
                             )
                         })
                         // Full Independent Review Verdict (untruncated Markdown)
@@ -2520,6 +2879,7 @@ fn render_trace_card(
 
 fn render_live_pipeline_stepper(
     active: RunStage,
+    stage_detail: Option<&str>,
     is_research: bool,
     show_clone: bool,
     show_tests: bool,
@@ -2547,6 +2907,10 @@ fn render_live_pipeline_stepper(
 
     let active_idx = active.step_index();
     let total = steps.len();
+    let right_label = match stage_detail {
+        Some(d) if !d.is_empty() => format!("{} • {d}", active.label()),
+        _ => active.label().to_string(),
+    };
 
     div()
         .w_full()
@@ -2623,11 +2987,17 @@ fn render_live_pipeline_stepper(
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(0x7dd3fc))
-                .child(active.label()),
+                .child(right_label),
         )
 }
 
-fn score_bar_row(label: &'static str, score: u8, threshold: u8, note: &str) -> impl IntoElement {
+fn score_bar_row(
+    label: &'static str,
+    score: u8,
+    threshold: u8,
+    note: &str,
+    expanded: bool,
+) -> impl IntoElement {
     let clamped = score.min(100);
     let color = if clamped >= threshold {
         0x34d399
@@ -2636,6 +3006,7 @@ fn score_bar_row(label: &'static str, score: u8, threshold: u8, note: &str) -> i
     } else {
         0xf87171
     };
+    let trimmed = note.trim();
     div()
         .flex()
         .flex_col()
@@ -2676,13 +3047,21 @@ fn score_bar_row(label: &'static str, score: u8, threshold: u8, note: &str) -> i
                         .bg(rgb(color)),
                 ),
         )
-        .when(!note.trim().is_empty(), |d| {
-            d.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x94a3b8))
-                    .child(note.trim().to_string()),
-            )
+        .when(!trimmed.is_empty(), |d| {
+            if expanded {
+                d.child(
+                    div()
+                        .pt_0p5()
+                        .child(render_markdown(trimmed)),
+                )
+            } else {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(summarize_one_line(trimmed, 112)),
+                )
+            }
         })
 }
 

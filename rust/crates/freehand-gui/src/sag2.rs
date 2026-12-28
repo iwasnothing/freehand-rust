@@ -28,6 +28,7 @@ pub struct Sag2Config {
     pub max_tool_calls: usize,
     pub top_k_per_call: usize,
     pub final_top_n: usize,
+    pub max_jev_candidates: usize,
 }
 
 impl Default for Sag2Config {
@@ -46,6 +47,7 @@ impl Default for Sag2Config {
             max_tool_calls: 3,
             top_k_per_call: 20,
             final_top_n: 10,
+            max_jev_candidates: 20,
         }
     }
 }
@@ -263,8 +265,8 @@ fn build_jev_scoring_prompt(
         s.push_str(&format!("\nCurrent Top Evidence Context:\n{shared_context}\n"));
     }
     s.push_str("\nCandidate Passages (score 0.0 to 1.0):\n");
-    for p in candidates.iter().take(40) {
-        let preview = truncate_chars(&p.body.replace('\n', " "), 360);
+    for p in candidates.iter().take(20) {
+        let preview = truncate_chars(&p.body.replace('\n', " "), 240);
         s.push_str(&format!(
             "- {} | {} | {}: {}\n",
             p.passage_id, p.rel_path, p.heading, preview
@@ -594,11 +596,17 @@ impl Sag2Store {
         let query_terms: HashSet<String> = tokenize_terms(query).into_iter().collect();
         let mut expanded_seed_ids: HashSet<String> = HashSet::new();
 
-        // Initial Jev scoring
+        // Initial Jev scoring (capped to max_jev_candidates for low latency)
+        let mut jev_scored_ids: HashSet<String> = HashSet::new();
         if let Some(dec) = scorer {
+            let cap = self.cfg.max_jev_candidates.max(1).min(pool.len());
+            let initial_slice = &pool[..cap];
             let jev_t0 = Instant::now();
-            match dec.score_passages(query, "", &pool).await {
+            match dec.score_passages(query, "", initial_slice).await {
                 Ok(scores) => {
+                    for p in initial_slice {
+                        jev_scored_ids.insert(p.passage_id.clone());
+                    }
                     apply_jev_scores(&mut pool, &scores);
                     sort_passages_desc(&mut pool);
                 }
@@ -610,9 +618,9 @@ impl Sag2Store {
         }
 
         // Dynamic bridge-term expansion loop (Spec §5.2 step 3)
-        let exp_t0 = Instant::now();
         let mut used_bridge_terms = query_terms.clone();
         for _round in 0..expansion_rounds {
+            let exp_step_t0 = Instant::now();
             let seeds: Vec<PassageRecord> = pool
                 .iter()
                 .filter(|p| !expanded_seed_ids.contains(&p.passage_id))
@@ -628,21 +636,24 @@ impl Sag2Store {
             let bridge_terms =
                 self.extract_bridge_terms(&seeds, &used_bridge_terms, self.cfg.max_bridge_terms);
             if bridge_terms.is_empty() {
+                telemetry.expansion_ms += exp_step_t0.elapsed().as_millis() as u64;
                 break;
             }
-            let mut added_any = false;
+            let mut newly_added: Vec<PassageRecord> = Vec::new();
             for bt in &bridge_terms {
                 used_bridge_terms.insert(bt.clone());
                 telemetry.bridge_terms_used.push(bt.clone());
                 let new_hits = self.fetch_bm25_pool(bt, 12);
                 for hit in new_hits {
                     if seen_ids.insert(hit.passage_id.clone()) {
+                        newly_added.push(hit.clone());
                         pool.push(hit);
-                        added_any = true;
                     }
                 }
             }
-            if !added_any {
+            telemetry.expansion_ms += exp_step_t0.elapsed().as_millis() as u64;
+
+            if newly_added.is_empty() {
                 continue;
             }
             // Keep pool bounded while NEVER evicting protected top-K hits.
@@ -663,23 +674,36 @@ impl Sag2Store {
                 pool = protected;
             }
             if let Some(dec) = scorer {
-                let shared_context = pool
-                    .iter()
-                    .take(3)
-                    .map(|p| format!("[{}] {}", p.passage_id, truncate_chars(&p.body, 220)))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let jev_t0 = Instant::now();
-                match dec.score_passages(query, &shared_context, &pool).await {
-                    Ok(scores) => {
-                        apply_jev_scores(&mut pool, &scores);
-                        sort_passages_desc(&mut pool);
+                // Score ONLY newly expanded unscored candidates (bounded to max_jev_candidates)
+                // instead of re-scoring the entire pool from scratch.
+                let mut to_score: Vec<PassageRecord> = newly_added
+                    .into_iter()
+                    .filter(|p| !jev_scored_ids.contains(&p.passage_id))
+                    .collect();
+                sort_passages_desc(&mut to_score);
+                to_score.truncate(self.cfg.max_jev_candidates.max(1));
+                if !to_score.is_empty() {
+                    let shared_context = pool
+                        .iter()
+                        .take(3)
+                        .map(|p| format!("[{}] {}", p.passage_id, truncate_chars(&p.body, 200)))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let jev_t0 = Instant::now();
+                    match dec.score_passages(query, &shared_context, &to_score).await {
+                        Ok(scores) => {
+                            for p in &to_score {
+                                jev_scored_ids.insert(p.passage_id.clone());
+                            }
+                            apply_jev_scores(&mut pool, &scores);
+                            sort_passages_desc(&mut pool);
+                        }
+                        Err(_) => {
+                            telemetry.jev_degraded = true;
+                        }
                     }
-                    Err(_) => {
-                        telemetry.jev_degraded = true;
-                    }
+                    telemetry.jev_ms += jev_t0.elapsed().as_millis() as u64;
                 }
-                telemetry.jev_ms += jev_t0.elapsed().as_millis() as u64;
             } else {
                 sort_passages_desc(&mut pool);
             }
@@ -688,7 +712,6 @@ impl Sag2Store {
                 protected_ids.insert(p.passage_id.clone());
             }
         }
-        telemetry.expansion_ms = exp_t0.elapsed().as_millis() as u64;
         telemetry.pool_size = pool.len();
 
         sort_passages_desc(&mut pool);

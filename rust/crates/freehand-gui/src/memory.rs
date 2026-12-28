@@ -1787,6 +1787,7 @@ mod tests {
             review_rejections: 0,
             active_run_id: None,
             active_stage: None,
+            active_stage_detail: None,
             blocked_reason: None,
             latest_plan: None,
             latest_gap_analysis: None,

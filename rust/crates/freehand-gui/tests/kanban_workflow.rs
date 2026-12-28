@@ -2237,6 +2237,94 @@ fn kanban_config_persists_decision_model_and_stores_gemini_key_privately() {
     assert!(!reopened.has_saved_gemini_api_key());
 }
 
+#[tokio::test]
+async fn research_parallel_queries_and_shallow_html_warning_e2e() {
+    use freehand_gui::research::{load_workspace_file_preview, ResearchTicketConfig};
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let src = ws.join("docs");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("nist-landing.html"),
+        "<html><body><h1>NIST CSF</h1><p>High-level overview page linking to PDF.</p></body></html>",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("rmf-landing.html"),
+        "<html><body><h1>NIST RMF</h1><p>Risk management summary page.</p></body></html>",
+    )
+    .unwrap();
+
+    let store = BoardStore::open(tmp.path()).unwrap();
+    let ticket = store
+        .create_ticket_full(
+            NewTicketInput {
+                objective: "NIST Risk Assessment".into(),
+                description: "Compare CSF and RMF.".into(),
+                acceptance_criteria: "- Covers both frameworks\n- Report saved".into(),
+                workspace_dir: ws.clone(),
+            },
+            freehand_gui::coding::TaskType::Research,
+            None,
+            Some(ResearchTicketConfig {
+                source_docs_subfolder: "docs".into(),
+                output_folder: "reports".into(),
+                output_filename: Some("nist-risk.md".into()),
+                sample_template: None,
+                match_sample_format: false,
+                min_quality_score: 70,
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+
+    // Plan emits 2 queries (which run in parallel batch of up to 3), each stops immediately,
+    // followed by Draft, Self-Eval PASS, and Agent Review PASS.
+    let plan = r#"{"report_outline":["Executive Summary","Comparison"],"queries":["NIST CSF overview","NIST RMF steps"]}"#;
+    let sag_stop = r#"{"intent_summary":"Collected","confirmed_relations":[],"unresolved_relations":[],"selected_passage_ids":[],"reasoning":"Done"}"#;
+    let draft = "# NIST Risk Assessment\n\n## Executive Summary\n\nCompared CSF and RMF.\n";
+    let self_pass = r#"{"passed":true,"summary":"Looks good","gap_analysis":""}"#;
+    let review_pass = r#"{"passed":true,"relevancy":86,"relevancy_notes":"On target","completeness":78,"completeness_notes":"Noted shallow HTML sources","accuracy":82,"accuracy_notes":"Grounded","summary":"Good report.","gap_analysis":""}"#;
+
+    let llm = ScriptedLlm::new(vec![
+        text_response(plan),
+        text_response(sag_stop),
+        text_response(sag_stop),
+        text_response(draft),
+        text_response(self_pass),
+        text_response(review_pass),
+    ]);
+
+    let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+    let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+    wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(10)).await;
+    handle.shutdown();
+    let _ = sm_task.await;
+
+    let loaded = store.get_ticket(&ticket.id).unwrap();
+    let metrics = loaded
+        .latest_research_metrics
+        .as_ref()
+        .expect("research metrics populated");
+    assert_eq!(metrics.docs_ingested, 2);
+    assert_eq!(metrics.queries_planned, 2);
+    assert!(
+        metrics
+            .shallow_corpus_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Shallow corpus") && w.contains("2 HTML")),
+        "expected shallow_corpus_warning for HTML landing pages, got {:?}",
+        metrics.shallow_corpus_warning
+    );
+
+    // Verify in-app report preview loads the generated report cleanly
+    let rel = metrics.report_rel_path.as_deref().unwrap();
+    let preview = load_workspace_file_preview(&ws, rel).unwrap();
+    assert!(preview.is_markdown);
+    assert!(preview.content.contains("NIST Risk Assessment"));
+}
+
 
 
 

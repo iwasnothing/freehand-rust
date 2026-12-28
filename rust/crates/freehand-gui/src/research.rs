@@ -240,6 +240,8 @@ pub struct ResearchRunMetrics {
     pub verified_passages_count: usize,
     #[serde(default)]
     pub report_rel_path: Option<String>,
+    #[serde(default)]
+    pub shallow_corpus_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -249,13 +251,19 @@ pub struct SourceDocsSummary {
     pub md_txt_count: usize,
     pub pdf_count: usize,
     pub docx_count: usize,
+    pub html_count: usize,
     pub other_supported_count: usize,
     pub sample_files: Vec<String>,
+    pub shallow_warning: Option<String>,
 }
 
 impl SourceDocsSummary {
     pub fn total_supported(&self) -> usize {
-        self.md_txt_count + self.pdf_count + self.docx_count + self.other_supported_count
+        self.md_txt_count
+            + self.pdf_count
+            + self.docx_count
+            + self.html_count
+            + self.other_supported_count
     }
 
     pub fn format_badge(&self) -> String {
@@ -279,11 +287,33 @@ impl SourceDocsSummary {
         if self.docx_count > 0 {
             parts.push(format!("{} .docx", self.docx_count));
         }
+        if self.html_count > 0 {
+            parts.push(format!("{} .html", self.html_count));
+        }
         if self.other_supported_count > 0 {
             parts.push(format!("{} other", self.other_supported_count));
         }
         format!("{total} doc(s): {}", parts.join(", "))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedSourceFile {
+    pub file_name: String,
+    pub rel_path: String,
+    pub bytes: u64,
+    pub shallow_html_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePreviewContent {
+    pub rel_path: String,
+    pub content: String,
+    pub is_markdown: bool,
+    pub extension: String,
+    pub total_bytes: u64,
+    pub line_count: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,6 +411,7 @@ pub fn scan_source_docs_summary(
 
     let mut files = Vec::new();
     collect_doc_files_recursive(&dir, &dir, exclude.as_deref(), &mut files);
+    let mut html_paths = Vec::new();
     for path in files {
         let ext = path
             .extension()
@@ -391,6 +422,12 @@ pub fn scan_source_docs_summary(
             "md" | "markdown" | "txt" => summary.md_txt_count += 1,
             "pdf" => summary.pdf_count += 1,
             "docx" => summary.docx_count += 1,
+            "html" | "htm" => {
+                summary.html_count += 1;
+                if html_paths.len() < 8 {
+                    html_paths.push(path.clone());
+                }
+            }
             _ => summary.other_supported_count += 1,
         }
         if summary.sample_files.len() < 8 {
@@ -401,7 +438,312 @@ pub fn scan_source_docs_summary(
             summary.sample_files.push(rel);
         }
     }
+    // Lightweight shallow-source check: flag when HTML landing pages appear sparse and no PDF/DOCX is present
+    if summary.html_count > 0 && summary.pdf_count == 0 && summary.docx_count == 0 {
+        let mut thin_html = 0usize;
+        for hp in &html_paths {
+            if let Ok(raw) = std::fs::read_to_string(hp) {
+                let text = convert_html_to_markdown(&raw);
+                if text.trim().chars().count() < 2_500 {
+                    thin_html += 1;
+                }
+            }
+        }
+        if thin_html > 0 {
+            summary.shallow_warning = Some(format!(
+                "{} of {} HTML file(s) look like short web/landing pages (< 2.5k chars extracted). Add or import full PDFs/Markdown for deeper evidence.",
+                thin_html, summary.html_count
+            ));
+        }
+    }
     summary
+}
+
+/// Evaluates whether the ingested golden-source corpus is too thin/shallow (e.g., landing-page HTML
+/// with minimal body text) and returns an actionable warning when so.
+pub fn assess_shallow_corpus(docs: &[IngestedDocument], passages_indexed: usize) -> Option<String> {
+    if docs.is_empty() {
+        return None;
+    }
+    let html_count = docs.iter().filter(|d| d.source_format == "html").count();
+    let total_chars: usize = docs.iter().map(|d| d.markdown_content.trim().chars().count()).sum();
+    let avg_chars = total_chars / docs.len().max(1);
+
+    if html_count > 0 && passages_indexed <= docs.len().saturating_mul(8) && avg_chars < 6_000 {
+        return Some(format!(
+            "Shallow corpus: {passages_indexed} passage(s) from {} doc(s) ({html_count} HTML, avg ~{avg_chars} chars/doc) — landing pages often lack full body text. Add full PDFs or detailed docs for deeper analysis.",
+            docs.len()
+        ));
+    }
+    if passages_indexed <= docs.len().saturating_mul(2) && avg_chars < 1_500 {
+        return Some(format!(
+            "Thin corpus: {passages_indexed} passage(s) from {} doc(s) (avg ~{avg_chars} chars/doc) — consider adding fuller source documents.",
+            docs.len()
+        ));
+    }
+    None
+}
+
+/// Derives a safe local filename + extension from a source URL and optional HTTP `Content-Type`.
+pub fn resolve_url_filename(url: &str, content_type: Option<&str>) -> String {
+    let trimmed = url.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let without_scheme = without_query
+        .strip_prefix("https://")
+        .or_else(|| without_query.strip_prefix("http://"))
+        .unwrap_or(without_query);
+
+    let segments: Vec<&str> = without_scheme
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let last_seg = segments.last().copied().unwrap_or("source");
+
+    let mut stem = last_seg.to_string();
+    let mut url_ext: Option<String> = None;
+    if let Some((base, ext)) = last_seg.rsplit_once('.') {
+        let lower_ext = ext.to_ascii_lowercase();
+        if is_supported_doc_ext(&lower_ext) && !base.is_empty() {
+            stem = base.to_string();
+            url_ext = Some(if lower_ext == "htm" {
+                "html".to_string()
+            } else {
+                lower_ext
+            });
+        }
+    }
+    // If URL ends in a generic segment like "final" / "index" or short nested path segment, include parent path segment (not bare host)
+    if segments.len() >= 3
+        && (stem.len() <= 5
+            || stem.eq_ignore_ascii_case("final")
+            || stem.eq_ignore_ascii_case("index"))
+    {
+        let parent = segments[segments.len() - 2];
+        stem = format!("{parent}-{stem}");
+    }
+    let clean_stem = slugify_filename(&stem);
+
+    let ct_ext = content_type.and_then(|ct| {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("application/pdf") {
+            Some("pdf")
+        } else if lower.contains("wordprocessingml.document") {
+            Some("docx")
+        } else if lower.contains("text/markdown") {
+            Some("md")
+        } else if lower.contains("text/csv") {
+            Some("csv")
+        } else if lower.contains("text/plain") {
+            Some("txt")
+        } else if lower.contains("text/html") {
+            Some("html")
+        } else {
+            None
+        }
+    });
+
+    let final_ext = ct_ext
+        .map(str::to_string)
+        .or(url_ext)
+        .unwrap_or_else(|| "html".to_string());
+    format!("{clean_stem}.{final_ext}")
+}
+
+/// Downloads a document from an `http://` or `https://` URL directly into the ticket's
+/// `source_docs_subfolder` using `curl`, returning metadata and an optional shallow-HTML hint.
+pub fn import_source_url_to_folder(
+    workspace_dir: &Path,
+    source_subfolder: &str,
+    raw_url: &str,
+) -> Result<ImportedSourceFile, String> {
+    let url = raw_url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("URL must start with https:// or http://".into());
+    }
+    if url.chars().any(char::is_whitespace) {
+        return Err("URL must not contain whitespace.".into());
+    }
+
+    let source_dir = resolve_workspace_subdir(workspace_dir, source_subfolder);
+    std::fs::create_dir_all(&source_dir)
+        .map_err(|e| format!("Failed to create source folder {}: {e}", source_dir.display()))?;
+
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_body = source_dir.join(format!(".freehand-import-{nonce}.part"));
+    let tmp_hdr = source_dir.join(format!(".freehand-import-{nonce}.hdr"));
+
+    let out = Command::new("curl")
+        .args([
+            "-sS",
+            "-L",
+            "--fail",
+            "--max-time",
+            "45",
+            "--max-filesize",
+            &MAX_DOC_BYTES.to_string(),
+            "-A",
+            "FreeHand-Research-Importer/1.0",
+            "-D",
+            &tmp_hdr.to_string_lossy(),
+            "-o",
+            &tmp_body.to_string_lossy(),
+            url,
+        ])
+        .output();
+
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_body);
+            let _ = std::fs::remove_file(&tmp_hdr);
+            return Err(format!("Failed to invoke curl: {e}"));
+        }
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let _ = std::fs::remove_file(&tmp_body);
+        let _ = std::fs::remove_file(&tmp_hdr);
+        return Err(if stderr.is_empty() {
+            format!("Download failed (curl exit {}).", out.status.code().unwrap_or(-1))
+        } else {
+            format!("Download failed: {stderr}")
+        });
+    }
+
+    let content_type = std::fs::read_to_string(&tmp_hdr).ok().and_then(|hdrs| {
+        // Use the last Content-Type header (after any redirects)
+        hdrs.lines()
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-type") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .next_back()
+    });
+    let _ = std::fs::remove_file(&tmp_hdr);
+
+    let base_name = resolve_url_filename(url, content_type.as_deref());
+    let mut final_name = base_name.clone();
+    let mut dest_path = source_dir.join(&final_name);
+    if dest_path.exists() {
+        let (stem, ext) = base_name.rsplit_once('.').unwrap_or((&base_name, "html"));
+        for suffix in 2..=99 {
+            let candidate = format!("{stem}-{suffix}.{ext}");
+            let cand_path = source_dir.join(&candidate);
+            if !cand_path.exists() {
+                final_name = candidate;
+                dest_path = cand_path;
+                break;
+            }
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_body, &dest_path) {
+        let _ = std::fs::remove_file(&tmp_body);
+        return Err(format!("Failed to save downloaded file: {e}"));
+    }
+
+    let bytes = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+    let shallow_html_hint = if final_name.ends_with(".html") || final_name.ends_with(".htm") {
+        std::fs::read_to_string(&dest_path).ok().and_then(|raw| {
+            let extracted = convert_html_to_markdown(&raw);
+            let chars = extracted.trim().chars().count();
+            if chars < 2_500 {
+                Some(format!(
+                    "Only ~{chars} chars extracted — if this is a landing page, paste the direct PDF link for full text."
+                ))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let rel_path = format!(
+        "{}/{}",
+        source_subfolder.trim().trim_end_matches('/'),
+        final_name
+    );
+
+    Ok(ImportedSourceFile {
+        file_name: final_name,
+        rel_path,
+        bytes,
+        shallow_html_hint,
+    })
+}
+
+const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+
+/// Safely loads a workspace-relative file for in-app preview (Markdown report or text/code artifact).
+pub fn load_workspace_file_preview(
+    workspace_dir: &Path,
+    rel_path: &str,
+) -> Result<FilePreviewContent, String> {
+    let trimmed = rel_path.trim().trim_start_matches("./");
+    if trimmed.is_empty() {
+        return Err("Empty file path.".into());
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("Refusing to preview path outside workspace: {rel_path}"));
+    }
+    let full = workspace_dir.join(rel);
+    if !full.exists() {
+        return Err(format!("File not found: {}", full.display()));
+    }
+    if !full.is_file() {
+        return Err(format!("Not a regular file: {}", full.display()));
+    }
+    if let (Ok(ws_canon), Ok(file_canon)) = (workspace_dir.canonicalize(), full.canonicalize()) {
+        if !file_canon.starts_with(&ws_canon) {
+            return Err(format!("File escapes workspace boundary: {rel_path}"));
+        }
+    }
+
+    let meta = std::fs::metadata(&full).map_err(|e| format!("Cannot read file metadata: {e}"))?;
+    let total_bytes = meta.len();
+    let mut file = std::fs::File::open(&full).map_err(|e| format!("Cannot open file: {e}"))?;
+    let mut buf = Vec::with_capacity((total_bytes as usize).min(MAX_PREVIEW_BYTES));
+    file.by_ref()
+        .take(MAX_PREVIEW_BYTES as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Cannot read file: {e}"))?;
+    let truncated = total_bytes as usize > MAX_PREVIEW_BYTES;
+    let content = String::from_utf8_lossy(&buf).to_string();
+    let line_count = content.lines().count();
+    let extension = full
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_markdown = matches!(extension.as_str(), "md" | "markdown");
+
+    Ok(FilePreviewContent {
+        rel_path: trimmed.replace('\\', "/"),
+        content,
+        is_markdown,
+        extension,
+        total_bytes,
+        line_count,
+        truncated,
+    })
 }
 
 /// Recursively discovers and converts all supported source documents into Markdown.
@@ -1281,5 +1623,93 @@ mod tests {
         };
         assert!(s.meets_threshold(70));
         assert!(!s.meets_threshold(75));
+    }
+
+    #[test]
+    fn detects_shallow_html_landing_pages_in_scan_and_ingest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::write(
+            ws.join("docs/nist-csf.html"),
+            "<html><body><h1>NIST CSF</h1><p>Landing page overview link to PDF.</p></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("docs/sources.md"),
+            "# Sources\n- https://www.nist.gov/cyberframework\n",
+        )
+        .unwrap();
+
+        let summary = scan_source_docs_summary(ws, "docs", Some("reports"));
+        assert_eq!(summary.html_count, 1);
+        assert_eq!(summary.md_txt_count, 1);
+        assert!(summary.format_badge().contains("1 .html"));
+        assert!(
+            summary.shallow_warning.is_some(),
+            "expected shallow HTML warning during pre-submit scan"
+        );
+
+        let cfg = ResearchTicketConfig::default();
+        let (docs, _) = discover_and_convert_docs(ws, &cfg).unwrap();
+        let warn = assess_shallow_corpus(&docs, 4);
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("Shallow corpus") && w.contains("1 HTML")),
+            "expected shallow corpus assessment warning, got {warn:?}"
+        );
+
+        // Rich Markdown corpus without HTML should NOT trigger a warning
+        let rich_docs = vec![IngestedDocument {
+            document_id: "D-1".into(),
+            rel_path: "full-spec.md".into(),
+            title: "Full Spec".into(),
+            source_format: "md".into(),
+            converted_to_md: false,
+            markdown_content: "Detailed specification content. ".repeat(300),
+        }];
+        assert!(assess_shallow_corpus(&rich_docs, 12).is_none());
+    }
+
+    #[test]
+    fn resolves_url_filenames_from_path_and_content_type() {
+        assert_eq!(
+            resolve_url_filename("https://example.org/docs/NIST.CSWP.29.pdf", Some("application/pdf")),
+            "nist-cswp-29.pdf"
+        );
+        assert_eq!(
+            resolve_url_filename("https://csrc.nist.gov/pubs/sp/800/30/r1/final", Some("text/html; charset=utf-8")),
+            "r1-final.html"
+        );
+        assert_eq!(
+            resolve_url_filename("https://example.org/download?id=42", Some("application/pdf")),
+            "download.pdf"
+        );
+        assert_eq!(
+            resolve_url_filename("https://example.org/spec.md", None),
+            "spec.md"
+        );
+    }
+
+    #[test]
+    fn loads_workspace_file_preview_safely_and_blocks_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("reports")).unwrap();
+        std::fs::write(
+            ws.join("reports/final.md"),
+            "# Executive Summary\n\nAll claims cited [P-0001].\n",
+        )
+        .unwrap();
+
+        let preview = load_workspace_file_preview(ws, "reports/final.md").unwrap();
+        assert!(preview.is_markdown);
+        assert_eq!(preview.line_count, 3);
+        assert!(!preview.truncated);
+        assert!(preview.content.contains("Executive Summary"));
+
+        assert!(load_workspace_file_preview(ws, "../etc/passwd").is_err());
+        assert!(load_workspace_file_preview(ws, "/etc/passwd").is_err());
+        assert!(load_workspace_file_preview(ws, "reports/missing.md").is_err());
     }
 }

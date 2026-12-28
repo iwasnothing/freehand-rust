@@ -207,6 +207,10 @@ pub struct CreateTicketModalState {
     pub gh_error: Option<String>,
     // Research ticket fields
     pub source_docs_subfolder: Entity<TextInput>,
+    pub source_url_input: Entity<TextInput>,
+    pub importing_url: bool,
+    pub url_import_notice: Option<String>,
+    pub url_import_error: Option<String>,
     pub output_folder: Entity<TextInput>,
     pub output_filename: Entity<TextInput>,
     pub sample_template: Option<SampleReportTemplate>,
@@ -257,6 +261,14 @@ impl CreateTicketModalState {
             let mut input = TextInput::new(cx, DEFAULT_SOURCE_SUBFOLDER, false, 1);
             input.set_text(DEFAULT_SOURCE_SUBFOLDER.to_string(), cx);
             input
+        });
+        let source_url_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "https://example.com/report.pdf or webpage URL to download into source folder",
+                false,
+                1,
+            )
         });
         let output_folder = cx.new(|cx| {
             let mut input = TextInput::new(cx, DEFAULT_OUTPUT_FOLDER, false, 1);
@@ -320,6 +332,10 @@ impl CreateTicketModalState {
             gh_repos: Vec::new(),
             gh_error: None,
             source_docs_subfolder,
+            source_url_input,
+            importing_url: false,
+            url_import_notice: None,
+            url_import_error: None,
             output_folder,
             output_filename,
             sample_template: None,
@@ -2241,6 +2257,9 @@ fn render_research_setup_card(
     };
     let gemini_missing_key =
         decision_model_mode == DecisionModelMode::Gemini && !gemini_key_ready;
+    let shallow_warning = docs_summary
+        .as_ref()
+        .and_then(|s| s.shallow_warning.clone());
     let src_badge = docs_summary.as_ref().map(|s| {
         if !s.exists {
             (false, "Folder not found".to_string())
@@ -2250,6 +2269,9 @@ fn render_research_setup_card(
             (true, format!("✓ {}", s.format_badge()))
         }
     });
+    let source_url_input = modal.source_url_input.clone();
+    let source_url_non_empty = !modal.source_url_input.read(cx).text().trim().is_empty();
+    let can_import_url = source_url_non_empty && !modal.importing_url;
     let _ = source_sub_text;
 
     div()
@@ -2274,16 +2296,16 @@ fn render_research_setup_card(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0xd8b4fe))
-                        .child("🔬 Research Ticket Setup (Agentic SAG v2)"),
+                        .child("🔬 Research Report Setup"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(0x64748b))
-                        .child("Ingest → Plan → Retrieve → Write → Evaluate"),
+                        .child("Reads docs → searches passages → writes cited report → scores quality"),
                 ),
         )
-        // A. Source Docs Subfolder (relative to workspace)
+        // A. Source Docs Subfolder (relative to workspace) + Direct URL Import
         .child(
             div()
                 .flex()
@@ -2379,8 +2401,114 @@ fn render_research_setup_card(
                     div()
                         .text_xs()
                         .text_color(rgb(0x64748b))
-                        .child("Scanned recursively. .md/.txt ingested directly; .pdf/.docx/.csv/.html converted to Markdown first."),
+                        .child("Place files (.md, .txt, .pdf, .docx, .csv, .html) in this subfolder, or paste a PDF/web URL below to download directly into it."),
                 )
+                // Inline URL Import Row
+                .child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(source_url_input))
+                        .child(
+                            div()
+                                .id("import-source-url-btn")
+                                .flex_shrink_0()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(if can_import_url {
+                                    rgb(0x6d28d9)
+                                } else {
+                                    rgb(0x334155)
+                                })
+                                .hover(|s| {
+                                    if can_import_url {
+                                        s.bg(rgb(0x7c3aed))
+                                    } else {
+                                        s
+                                    }
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if can_import_url {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(0x94a3b8)
+                                })
+                                .when(can_import_url, |d| {
+                                    d.cursor_pointer().on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            cx.stop_propagation();
+                                            app.import_research_source_url(cx);
+                                        }),
+                                    )
+                                })
+                                .child(if modal.importing_url {
+                                    "Downloading…"
+                                } else {
+                                    "🌐 Fetch URL"
+                                }),
+                        ),
+                )
+                .when_some(modal.url_import_notice.clone(), |d, note| {
+                    let is_hint = note.contains('⚠');
+                    d.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if is_hint {
+                                rgba(0xf59e0b1a)
+                            } else {
+                                rgba(0x10b98122)
+                            })
+                            .border_1()
+                            .border_color(if is_hint {
+                                rgba(0xf59e0b66)
+                            } else {
+                                rgba(0x10b98155)
+                            })
+                            .text_xs()
+                            .text_color(if is_hint {
+                                rgb(0xfde68a)
+                            } else {
+                                rgb(0x6ee7b7)
+                            })
+                            .child(note),
+                    )
+                })
+                .when_some(modal.url_import_error.clone(), |d, err| {
+                    d.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgba(0xef44441a))
+                            .border_1()
+                            .border_color(rgba(0xef444466))
+                            .text_xs()
+                            .text_color(rgb(0xfca5a5))
+                            .child(format!("⚠ {err}")),
+                    )
+                })
+                .when_some(shallow_warning, |d, warn| {
+                    d.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgba(0xf59e0b1a))
+                            .border_1()
+                            .border_color(rgba(0xf59e0b66))
+                            .text_xs()
+                            .text_color(rgb(0xfde68a))
+                            .child(format!("⚠ {warn}")),
+                    )
+                })
                 .when_some(source_err, |d, err| {
                     d.child(
                         div()
@@ -2729,7 +2857,9 @@ fn render_research_setup_card(
                         } else {
                             rgb(0x94a3b8)
                         })
-                        .child(format!("Jev Decision Model: {decision_label}")),
+                        .child(format!(
+                            "Passage Relevance Scorer (Jev): {decision_label} — ranks search hits"
+                        )),
                 )
                 .child(
                     div()

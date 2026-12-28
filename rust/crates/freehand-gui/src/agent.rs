@@ -2468,15 +2468,29 @@ pub async fn generate_ticket_draft(
     let cfg = store.config();
     let token = resolve_token(&store, &cfg);
 
-    let instructions = "You are a concise software engineer drafting a Kanban task ticket for an autonomous coding agent. \
-        Stay STRICTLY scoped to the user's Objective:\n\
-        - Preserve exact function signatures, types, and requirements stated in the Objective — do NOT invent alternative API designs (e.g. changing `&str` to `Cow`), extra helper variants, README/documentation updates, or extra lint/formatting gates (`clippy`, `rustfmt`, `eslint`) unless explicitly requested by the user.\n\
-        - Treat Installed Agent Skills as quality guidance for execution, NOT permission to expand ticket scope.\n\
-        Write:\n\
-        1. `description`: a tight, actionable 3-6 line description covering only the requested behavior and core edge cases.\n\
-        2. `acceptance_criteria`: 3-5 concise, verifiable Markdown bullet items (`- ...`) directly matching the Objective (plus unit tests and passing the project test suite for Coding tickets).\n\
-        Respond with ONLY a valid JSON object: {\"description\": \"...\", \"acceptance_criteria\": \"...\"}. \
-        Do not wrap the response in extra prose outside the JSON object.";
+    let instructions = if req.task_type == TaskType::Research {
+        "You are a concise research analyst drafting a Kanban Research Ticket. \
+         Stay tightly scoped to the user's Research Objective:\n\
+         - Treat Installed Agent Skills as citation/quality guidance, NOT permission to pad the ticket with redundant boilerplate.\n\
+         Write:\n\
+         1. `description`: a crisp, scannable Content Details brief (6-10 lines max) containing:\n\
+            - 1-2 sentences stating the research goal and target audience.\n\
+            - A `Required Sections:` Markdown bullet list naming 4-6 concrete report sections tailored to the Objective (e.g., Executive Summary, Comparative Analysis / Matrix, Key Findings & Risks, Actionable Recommendations — adapted directly to the Objective and any Sample Template headings).\n\
+            - 2-3 specific questions or data points to extract from the source docs.\n\
+         2. `acceptance_criteria`: 3-5 concise, verifiable Markdown bullet items (`- ...`) covering inline source citations (`[P-xxxx | filename]`), completeness of the Required Sections, honest gap reporting when source docs lack data, and writing the report to the configured output path.\n\
+         Respond with ONLY a valid JSON object: {\"description\": \"...\", \"acceptance_criteria\": \"...\"}. \
+         Do not wrap the response in extra prose outside the JSON object."
+    } else {
+        "You are a concise software engineer drafting a Kanban task ticket for an autonomous coding agent. \
+         Stay STRICTLY scoped to the user's Objective:\n\
+         - Preserve exact function signatures, types, and requirements stated in the Objective — do NOT invent alternative API designs (e.g. changing `&str` to `Cow`), extra helper variants, README/documentation updates, or extra lint/formatting gates (`clippy`, `rustfmt`, `eslint`) unless explicitly requested by the user.\n\
+         - Treat Installed Agent Skills as quality guidance for execution, NOT permission to expand ticket scope.\n\
+         Write:\n\
+         1. `description`: a tight, actionable 3-6 line description covering only the requested behavior and core edge cases.\n\
+         2. `acceptance_criteria`: 3-5 concise, verifiable Markdown bullet items (`- ...`) directly matching the Objective (plus unit tests and passing the project test suite for Coding tickets).\n\
+         Respond with ONLY a valid JSON object: {\"description\": \"...\", \"acceptance_criteria\": \"...\"}. \
+         Do not wrap the response in extra prose outside the JSON object."
+    };
 
     let task_type_block = match (req.task_type, req.coding.as_ref(), req.research.as_ref()) {
         (TaskType::Research, _, Some(r)) => {
@@ -2605,7 +2619,7 @@ pub fn parse_research_plan(raw: &str, fallback_objective: &str) -> ResearchPlan 
                     .filter_map(Value::as_str)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
-                    .take(6)
+                    .take(4)
                     .collect()
             })
             .unwrap_or_default();
@@ -2747,16 +2761,16 @@ fn build_decision_scorer(
     client: Arc<dyn LlmClient>,
     cfg: &KanbanConfig,
     token: &str,
-) -> Box<dyn crate::sag2::DecisionScorer> {
+) -> Arc<dyn crate::sag2::DecisionScorer> {
     if cfg.decision_model_mode == crate::research::DecisionModelMode::Gemini {
         if let Some(api_key) = store.resolve_gemini_api_key() {
-            return Box::new(crate::sag2::GeminiDecisionScorer::new(
+            return Arc::new(crate::sag2::GeminiDecisionScorer::new(
                 api_key,
                 cfg.gemini_decision_model.clone(),
             ));
         }
     }
-    Box::new(crate::sag2::SystemLlmDecisionScorer::new(
+    Arc::new(crate::sag2::SystemLlmDecisionScorer::new(
         client,
         cfg.clone(),
         token.to_string(),
@@ -2884,12 +2898,15 @@ async fn run_research_execution_agent(
         }
     };
 
+    let shallow_corpus_warning =
+        crate::research::assess_shallow_corpus(&docs, ingest_stats.passages_indexed);
     let mut metrics = crate::research::ResearchRunMetrics {
         ingest_duration_ms: ingest_stats.duration_ms,
         docs_ingested: ingest_stats.docs_indexed,
         docs_converted,
         passages_indexed: ingest_stats.passages_indexed,
         report_rel_path: Some(report_rel_path.clone()),
+        shallow_corpus_warning: shallow_corpus_warning.clone(),
         ..Default::default()
     };
     let _ = store.set_research_metrics(&ticket_id, &run_id, metrics.clone());
@@ -2903,6 +2920,10 @@ async fn run_research_execution_agent(
     } else {
         format!("\n\nSkipped/warnings:\n- {}", warnings.join("\n- "))
     };
+    let shallow_note = shallow_corpus_warning
+        .as_ref()
+        .map(|w| format!("\n\n⚠ {w}"))
+        .unwrap_or_default();
     let _ = store.append_trace(
         &ticket_id,
         Some(&run_id),
@@ -2913,7 +2934,7 @@ async fn run_research_execution_agent(
             ingest_stats.docs_indexed, ingest_stats.passages_indexed, ingest_stats.duration_ms
         ),
         format!(
-            "Decision model: {} ({})\nSource folder: `{}`\n\nCatalog:\n{}{warn_note}",
+            "Decision model: {} ({})\nSource folder: `{}`\n\nCatalog:\n{}{warn_note}{shallow_note}",
             cfg.decision_model_mode.label(),
             if cfg.decision_model_mode == crate::research::DecisionModelMode::Gemini {
                 if store.resolve_gemini_api_key().is_some() {
@@ -2942,6 +2963,7 @@ async fn run_research_execution_agent(
         String::new()
     };
 
+    let sag_store = Arc::new(sag_store);
     let scorer = build_decision_scorer(&store, client.clone(), &cfg, &token);
     let mut prior_gap = ticket.latest_gap_analysis.clone();
     let mut evidence_map: BTreeMap<String, crate::sag2::PassageRecord> = BTreeMap::new();
@@ -2953,12 +2975,24 @@ async fn run_research_execution_agent(
         let _ = store.set_iteration(&ticket_id, &run_id, iter);
 
         // --- PHASE 1: RESEARCH QUERY PLANNING ---
-        let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Planning);
-        let plan_instructions = "You are a senior research planning agent. \
-            Decompose the user's Research Objective and Content Details into a structured report outline and \
-            2 to 5 focused retrieval queries for the Agentic SAG2 golden-source database. \
-            Include any missing aspects from prior gap analysis or human feedback. \
-            Output STRICT JSON only: {\"report_outline\": [\"...\"], \"queries\": [\"...\"]}.";
+        let _ = store.set_active_stage_with_detail(
+            &ticket_id,
+            &run_id,
+            RunStage::Planning,
+            Some("Query plan".into()),
+        );
+        let plan_instructions = if evidence_map.is_empty() {
+            "You are a senior research planning agent. \
+             Decompose the user's Research Objective and Content Details into a structured report outline and \
+             2 to 3 focused, non-overlapping retrieval queries for the Agentic SAG2 golden-source database. \
+             Include any missing aspects from prior gap analysis or human feedback. \
+             Output STRICT JSON only: {\"report_outline\": [\"...\"], \"queries\": [\"...\"]}."
+        } else {
+            "You are a senior research planning agent revising a research report. \
+             You ALREADY have verified passages from previous iterations. \
+             Emit ONLY 1 to 2 targeted retrieval queries to fill the specific missing items in Prior Gap Analysis (do not repeat already-answered queries). \
+             Output STRICT JSON only: {\"report_outline\": [\"...\"], \"queries\": [\"...\"]}."
+        };
         let plan_prompt = format!(
             "Ticket: {}\n\
              Research Objective:\n{}\n\n\
@@ -2966,6 +3000,7 @@ async fn run_research_execution_agent(
              Acceptance Criteria:\n{}\n\n\
              Golden-Source Document Catalog:\n{}\n\n\
              {}\n\n\
+             Already Verified Passages Collected: {}\n\n\
              Installed Skills:\n{skills_block}\n\n\
              Human / Review Comments:\n{comments_block}\n\n\
              Prior Gap Analysis (address every gap!):\n{}",
@@ -2986,6 +3021,7 @@ async fn run_research_execution_agent(
                         .unwrap_or_default()
                 )
             },
+            evidence_map.len(),
             prior_gap.as_deref().unwrap_or("None")
         );
         let plan_items = vec![serde_json::json!({"type": "message", "role": "user", "content": plan_prompt})];
@@ -3042,53 +3078,95 @@ async fn run_research_execution_agent(
             plan_md,
         );
 
-        // --- PHASE 2: AGENTIC SAG v2 RETRIEVAL ---
-        let _ = store.set_active_stage(&ticket_id, &run_id, RunStage::Retrieving);
-        for (q_ix, query) in plan.queries.iter().enumerate() {
+        // --- PHASE 2: AGENTIC SAG v2 RETRIEVAL (PARALLEL BOUNDED BATCHES OF 3) ---
+        let total_queries = plan.queries.len();
+        let _ = store.set_active_stage_with_detail(
+            &ticket_id,
+            &run_id,
+            RunStage::Retrieving,
+            Some(format!("Q 0/{total_queries}")),
+        );
+        let mut completed_queries = 0usize;
+        let indexed_queries: Vec<(usize, String)> = plan
+            .queries
+            .iter()
+            .cloned()
+            .enumerate()
+            .collect();
+        for batch in indexed_queries.chunks(3) {
             if !store.is_run_active(&ticket_id, &run_id) {
                 return;
             }
-            let sag_out = crate::sag2::run_agentic_sag2_query(
-                &sag_store,
-                query,
-                client.clone(),
-                &cfg,
-                &token,
-                Some(scorer.as_ref()),
-            )
-            .await;
-            metrics.tool_calls_used += sag_out.tool_calls_used;
-            metrics.bm25_ms += sag_out.bm25_ms;
-            metrics.expansion_ms += sag_out.expansion_ms;
-            metrics.jev_ms += sag_out.jev_ms;
-            metrics.jev_degraded_count += sag_out.jev_degraded_count;
-            metrics.hallucinated_ids_dropped += sag_out.hallucinated_ids_dropped;
-            if sag_out.budget_exhausted {
-                metrics.budget_exhausted_count += 1;
+            let mut join_set = tokio::task::JoinSet::new();
+            for (q_ix, query) in batch.iter().cloned() {
+                let sag_ref = sag_store.clone();
+                let client_ref = client.clone();
+                let cfg_ref = cfg.clone();
+                let token_ref = token.clone();
+                let scorer_ref = scorer.clone();
+                join_set.spawn(async move {
+                    let out = crate::sag2::run_agentic_sag2_query(
+                        sag_ref.as_ref(),
+                        &query,
+                        client_ref,
+                        &cfg_ref,
+                        &token_ref,
+                        Some(scorer_ref.as_ref()),
+                    )
+                    .await;
+                    (q_ix, query, out)
+                });
             }
-            for p in sag_out.verified_passages {
-                evidence_map.entry(p.passage_id.clone()).or_insert(p);
-            }
-            metrics.verified_passages_count = evidence_map.len();
-            let _ = store.set_research_metrics(&ticket_id, &run_id, metrics.clone());
 
-            let trace_detail = format!(
-                "Query: `{query}`\nTool calls: {} | Verified passages total: {} | Hallucinated dropped: {}{}\n\n{}\n\nIntent: {}",
-                sag_out.tool_calls_used,
-                evidence_map.len(),
-                sag_out.hallucinated_ids_dropped,
-                if sag_out.budget_exhausted { " [budget exhausted]" } else { "" },
-                sag_out.search_trace.join("\n"),
-                if sag_out.intent_summary.is_empty() { "—" } else { &sag_out.intent_summary }
-            );
-            let _ = store.append_trace(
-                &ticket_id,
-                Some(&run_id),
-                iter,
-                TraceKind::SagSearch,
-                format!("Iter {iter} • SAG2 Query {}/{} ({} calls)", q_ix + 1, plan.queries.len(), sag_out.tool_calls_used),
-                trace_detail,
-            );
+            let mut batch_results = Vec::with_capacity(batch.len());
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((q_ix, query, sag_out)) = res {
+                    completed_queries += 1;
+                    let _ = store.set_active_stage_with_detail(
+                        &ticket_id,
+                        &run_id,
+                        RunStage::Retrieving,
+                        Some(format!("Q {completed_queries}/{total_queries}")),
+                    );
+                    batch_results.push((q_ix, query, sag_out));
+                }
+            }
+            // Keep trace entries in deterministic plan order
+            batch_results.sort_by_key(|(q_ix, _, _)| *q_ix);
+            for (q_ix, query, sag_out) in batch_results {
+                metrics.tool_calls_used += sag_out.tool_calls_used;
+                metrics.bm25_ms += sag_out.bm25_ms;
+                metrics.expansion_ms += sag_out.expansion_ms;
+                metrics.jev_ms += sag_out.jev_ms;
+                metrics.jev_degraded_count += sag_out.jev_degraded_count;
+                metrics.hallucinated_ids_dropped += sag_out.hallucinated_ids_dropped;
+                if sag_out.budget_exhausted {
+                    metrics.budget_exhausted_count += 1;
+                }
+                for p in sag_out.verified_passages {
+                    evidence_map.entry(p.passage_id.clone()).or_insert(p);
+                }
+                metrics.verified_passages_count = evidence_map.len();
+                let _ = store.set_research_metrics(&ticket_id, &run_id, metrics.clone());
+
+                let trace_detail = format!(
+                    "Query: `{query}`\nTool calls: {} | Verified passages total: {} | Hallucinated dropped: {}{}\n\n{}\n\nIntent: {}",
+                    sag_out.tool_calls_used,
+                    evidence_map.len(),
+                    sag_out.hallucinated_ids_dropped,
+                    if sag_out.budget_exhausted { " [budget exhausted]" } else { "" },
+                    sag_out.search_trace.join("\n"),
+                    if sag_out.intent_summary.is_empty() { "—" } else { &sag_out.intent_summary }
+                );
+                let _ = store.append_trace(
+                    &ticket_id,
+                    Some(&run_id),
+                    iter,
+                    TraceKind::SagSearch,
+                    format!("Iter {iter} • SAG2 Query {}/{total_queries} ({} calls)", q_ix + 1, sag_out.tool_calls_used),
+                    trace_detail,
+                );
+            }
         }
 
         if !store.is_run_active(&ticket_id, &run_id) {

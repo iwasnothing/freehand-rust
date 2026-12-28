@@ -43,7 +43,7 @@ impl TaskType {
                 "Clone a GitHub repo, load language best-practice skills, and run all tests on evaluation."
             }
             TaskType::Research => {
-                "Ingest golden-source docs with SAG v2, generate a grounded report, and score quality."
+                "Analyze local docs & web sources, generate a cited report, and score quality."
             }
             TaskType::General => {
                 "Base ticket form for general workspace tasks, documentation, or custom flows."

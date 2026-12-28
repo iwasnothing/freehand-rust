@@ -307,13 +307,13 @@ pub fn render_config_modal(
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(0xd8b4fe))
-                                                        .child("🔬 SAG v2 Decision Model (Jev)"),
+                                                        .child("🔬 Research Passage Scorer (SAG v2 / Jev)"),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(rgb(0x64748b))
-                                                        .child("Used for Research ticket passage reranking"),
+                                                        .child("Ranks retrieved passages during Research searches"),
                                                 ),
                                         )
                                         .child(
@@ -366,7 +366,7 @@ pub fn render_config_modal(
                                                 div()
                                                     .text_xs()
                                                     .text_color(rgb(0x94a3b8))
-                                                    .child("Uses the primary System Default LLM configured above to score SAG2 passages (degrades cleanly to BM25 on error)."),
+                                                    .child("Works out of the box using your primary model above to rank search hits (falls back to keyword BM25 on error). Switch to Gemini API for a faster dedicated scorer."),
                                             )
                                         })
                                         .when(is_gemini, |d| {
