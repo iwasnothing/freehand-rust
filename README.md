@@ -51,33 +51,62 @@ Built with **GPUI** (`gpui` + `gpui_platform`), `freehand-gui` turns Freehand in
 
 ### Autonomous 6-Column Workflow & Scrum Master
 - **Columns**: `To-Do` → `In Progress` → `Blocked` → `Agent Review` → `Human Review` → `Done`.
-- **Scrum Master (`scrum_master.rs`)**: Background coordinator with configurable concurrency caps (`max_concurrent_agents`), automatic orphan recovery across restarts, stall watchdog (`stall_timeout_secs`), drag-and-drop cancellation, and instant wakeup on worker completion.
-- **Two-Stage Verification**: Execution agents run a `Plan → Execute → Self-Review` loop (with gap-driven re-planning up to `max_iterations`), followed by an **Independent Review Agent** that verifies workspace output read-only against all Acceptance Criteria before moving tickets to `Human Review`.
-- **Board Cards**: Show live active heartbeats, compact `✓ Review Pass` / `✗ Review Fail` pills, installed skill counts (`⚡N`), iteration/trace/comment/chat counters, and Markdown-cleaned blocker previews.
+- **Scrum Master (`scrum_master.rs`)**: Background coordinator with configurable concurrency caps (`max_concurrent_agents`), automatic orphan recovery across restarts, stall watchdog (`stall_timeout_secs`), drag-and-drop cancellation, async AI ticket drafting, direct post-completion `dbt build` reruns, and instant wakeup on worker completion.
+- **Two-Stage Verification**: Execution agents run task-specific autonomous pipelines (with gap-driven re-planning up to `max_iterations`), followed by an **Independent Review Agent** that verifies workspace output read-only against all Acceptance Criteria before moving tickets to `Human Review`.
+- **Board Cards**: Show task-type badges (`💻 Coding`, `🔬 Research`, `🔄 Data • dev/prod`, `🛡 Gate`), live stage progress strips with sub-stage detail & elapsed runtime, status pills (`🧪 Tests Pass/Fail`, `📊 Rel • Comp • Acc`, `✓ dbt PASS / ✗ dbt FAIL`, `✓ Review Pass/Fail`), installed skill counts (`⚡N`), and Markdown-cleaned blocker previews.
 
-### Create Task Ticket Modal
-- **Task Type Selection**: Choose between **💻 Coding** (first option, extending the base form) and **📋 General** (base task ticket form).
-- **Coding Ticket Workflow**:
-  - **GitHub Repository Cloning**: Paste any GitHub URL (`https://github.com/owner/repo`, SSH, or `owner/repo`) or pick directly from your GitHub account (`🐙 Choose from GitHub…` via `gh`), specify an optional branch, and either click **Clone Now** to clone locally immediately (auto-detecting language, workspace skills, and test command) or submit to auto-clone when the execution agent starts.
-  - **Programming Language & Best-Practice Skill Library**: Auto-detects or lets you pick the language (`Rust`, `TypeScript / JS`, `Python`, `Go`, `Java / Kotlin`, `C / C++`, `C# / .NET`), automatically attaching the matching **Best Coding Practices** preset skill and tailoring the Preset Library to that language's best-practice and testing skills.
-  - **Automated Full Test-Suite Evaluation**: Enabled by default on Coding tickets (with auto-detected or custom test command), executing all tests during both execution self-review and independent agent review and gating progression on passing tests.
-- **✨ Generate with AI**: Drafts a structured **Task Description** and verifiable **Acceptance Criteria** checklist from the Objective, grounded in the selected task type, repository/language/test policy, workspace directory listing, recalled long-term memory lessons, and any installed skills.
-- **Per-Ticket Agent Skills**:
-  - **Context-Aware Preset Library**: Shows curated language best-practice & testing presets for **Coding** tickets and general engineering skills for **General** tickets, searchable and filterable inside an inline 2-column picker.
-  - **Workspace Auto-Discovery**: Automatically detects skills in `<workspace>/.agents/skills/`, `<workspace>/.freehand/skills/`, and `<workspace>/skills/`.
-  - **Local File & Folder Import**: Select individual `SKILL.md` / `skills.md` / `*.md` files or skill folders (automatically indexing companion `scripts/` and `references/` files, or loading all skills from a collection folder).
-  - **Rendered Preview & Prompt Injection**: Click any installed skill chip to preview its rendered Markdown instructions; installed skills are snapshotted on the ticket and injected into Plan, Execute, Review, Chat, and AI Draft prompts.
+### Create Task Ticket Modal & Task Type User Journeys
+
+The Create Task Ticket modal opens with a **2×2 Task Type selector** (`💻 Coding`, `🔬 Research`, `🔄 Data Transform`, `📋 General`) that extends the shared base form (**Objective**, **✨ Generate with AI**, **Description**, **Acceptance Criteria**, **Workspace Folder**, and **Per-Ticket Agent Skills**):
+
+```mermaid
+flowchart LR
+    Create["+ New Ticket (2×2 Task Type Grid)"] --> ToDo["To-Do"]
+    ToDo --> InProg["In Progress (Task-Specific Pipeline)"]
+    InProg --> AgentRev["Agent Review (Programmatic Gates + Independent LLM Review)"]
+    AgentRev -->|Fail| ToDo
+    AgentRev -->|Pass| HumanRev["Human Review (Preview / Edit / Rerun / Approve)"]
+    HumanRev -->|Approve / Prod Build| Done["Done (+ Memory Consolidation & Audit Journal)"]
+```
+
+#### 1. 💻 Coding User Journey
+1. **Configure**: Select `💻 Coding`, optionally paste a GitHub URL (`https://github.com/owner/repo`, SSH, or `owner/repo`) or pick from **`🐙 Choose from GitHub…`** (`gh`), choose an optional branch, and pick/auto-detect the programming language (`Rust`, `TypeScript / JS`, `Python`, `Go`, `Java / Kotlin`, `C / C++`, `C# / .NET`). Click **Clone Now** to clone locally immediately or let the agent auto-clone on start.
+2. **Skills & Draft**: The matching **Best Coding Practices** preset skill auto-loads, and **`✨ Generate with AI`** drafts a scoped Coding description & test-verified acceptance criteria.
+3. **Autonomous Execution (`Cloning → Plan → Execute → Tests → Self-Review`)**: Agent edits code, runs the full test suite (`cargo test`, `pytest`, `npm test`, `go test ./...`, or custom command), and loops on failures.
+4. **Independent Review & Human Approval**: Review agent re-runs the full test suite read-only (gating pass on 0 test failures) and records Git-aware `Files Changed` (excluding `.gitignore`d artifacts like `Cargo.lock`) before moving to `Human Review` → `Done`.
+
+#### 2. 🔬 Research User Journey (Agentic SAG v2)
+1. **Configure Sources & Output**: Select `🔬 Research`, pick the **Source Docs Subfolder** (live scan badge shows `.md`, `.txt`, `.pdf`, `.docx`, `.csv`, `.html` counts + shallow-corpus warnings), optionally download web pages/PDFs inline with **`🌐 Fetch URL`**, set **Output Report Folder** + optional filename, and optionally upload a **Sample Report Template** with **`☑ Match sample report format`**.
+2. **Decision Model Config**: In Settings (`⚙`), choose between **`System Default`** (main configured LLM) or **`Gemini API`** (`gemini-2.5-flash` + private API key stored in `AuthStore`) for SAG v2 passage reranking/expansion.
+3. **Autonomous Execution (`Ingest → Plan → Retrieve → Write → Evaluate`)**:
+   - Recursively ingests source docs (`.txt`/`.md` directly; `.pdf`, `.docx`, `.csv`, `.html` converted to Markdown) into a per-ticket SQLite FTS5 **SAG v2** database.
+   - Plans search queries, expands them with synonyms, runs parallel batched SAG v2 retrieval & reranking, drafts the cited Markdown report (`[P-xxxx | filename]`), and self-evaluates completeness/accuracy (looping back to planning if gaps remain).
+4. **Quality Evaluation Scorecard & In-App Preview**: Independent Review scores **Relevancy**, **Completeness**, and **Accuracy** (0–100 with collapsible reviewer notes), gating pass on minimum quality thresholds. Open the report directly in-app from the Detail Panel with full Markdown rendering.
+
+#### 3. 🔄 Data Transform User Journey (`dbt v2.0 + DuckDB + DuckLake/Parquet`)
+1. **Toolchain & Source Discovery**: Select `🔄 Data Transform`. Click **`⬇ Install dbt v2 & DuckDB (~420 MB)`** (or keep **`☑ Auto-install if missing`** — uses a disk-backed `TMPDIR` at `~/.cache/freehand-tmp`, verifies binary + `--version`, and never silently degrades). Point to a read-only **Data Source** (folder, file(s), or remote URI), optionally download datasets via **`🌐 Fetch URL`**, and click **`🔍 Inspect Schema`** to inspect live column names & DuckDB types.
+2. **dbt v2.0 & Policy Config**: Configure Project Name, Profile Name, dbt Project Folder, Catalog Backend (`DuckLake (Local Parquet)`, `Iceberg REST (S3/GCS)`, `DuckDB Local`), Catalog Name, Output Lake Path, Metadata/REST URI, Task Kind (`New Model`, `Refactor`, `Add Tests`, `Schema Migration`), Layer, Materialization, Target Models, Primary/Grain Keys, Target Env (`dev` / `prod` with amber Policy Gate warning), Required Tests (`unique`, `not_null`, `accepted_values`, `relationships`), Extra Constraints, and optional **`☐ Pause for Config Review`**. Clicking **`✨ Generate with AI`** auto-inspects DuckDB schemas so drafts only reference real columns.
+3. **Autonomous Execution (`Install → Discover → Generate → Compile → Review`)**:
+   - Auto-installs/verifies `dbt v2.0` & `duckdb`, discovers schemas, and prompts the LLM agent to generate **all** dbt v2.0 files (`dbt_project.yml`, `profiles.yml`, `catalogs.yml`, `models/staging/_sources.yml` with `config: { external_location: ... }`, staging/mart `.sql`, `models/**/schema.yml`, and `freehand-config/policy_gates.toml`).
+   - Enforces heredoc-aware policy guardrails (blocks mutations to read-only raw data, protects human-locked files, and blocks `--target prod` prior to approval).
+   - If **`Pause for Config Review`** is enabled, runs `dbt parse` and pauses in `Human Review` before the first `dbt build`. Otherwise runs `dbt parse --write-index --no-write-json`, `dbt compile`, and `dbt build --target dev`, parses Fusion model/test counts, extracts DAG lineage, and queries materialized Parquet outputs via DuckDB.
+4. **Post-Completion In-App Review, Edit, Data Preview & Rerun**:
+   - Inside the Detail Panel workbench, inspect **Parse/Compile/Build** status, **DAG Lineage**, **📊 Data Output Preview** (row counts + sample rows + persistence drift warnings), and click any file under **`📁 dbt Config, YAML & SQL Files`** to edit in-app.
+   - Includes **pre-save YAML & dbt v2.0 linting**, **inline ANSI-stripped dbt errors**, **`± Diff`** vs agent snapshots, **`🔒 Locked` / `🔓 Unlock`** human-edit protection, **`▶ Save & Rerun dbt Build`** (direct `dbt parse → compile → build` without LLM cost — promotes `Blocked` → `Human Review` on pass), **`🔁 Save & Rerun Agent -> To-Do`**, and **`Approve & Build (prod) -> Done`** (runs `--target prod` and appends `.freehand/audit/journal.jsonl`).
+
+#### 4. 📋 General User Journey
+1. **Configure**: Select `📋 General`, enter an **Objective**, **Task Description** (or click **`✨ Generate with AI`**), **Acceptance Criteria**, **Workspace Folder**, and any optional **Agent Skills** (from Preset Library, workspace `.agents/skills` / `.freehand/skills` / `skills/`, or local file/folder import).
+2. **Execute & Approve**: Agent runs `Plan → Execute → Self-Review`, then Independent Agent Review verifies acceptance criteria and moves the ticket to `Human Review` where you can inspect artifacts, leave rework comments, chat with the agent, or click **`Approve -> Done`**.
 
 ### Ticket Detail Panel
-- **Header & Per-Ticket Telemetry**: Displays ticket ID, status pill, Coding language & GitHub repo badges (`💻 Coding • Rust`, `🐙 owner/repo`), workspace path, action buttons (`Approve -> Done`, `Move -> To-Do`, `Delete`), model badge (`🤖`), relative Created/Updated timestamps, accumulated runtime, and a 4-tile KPI strip (`ITERATION & TIME`, `REVIEW & PLAN` with top-level step counts, `TRACE`, and `USAGE & COST` with token totals and estimated USD cost).
+- **Header & Per-Ticket Telemetry**: Displays ticket ID, status pill, task-type & path/repo/policy-gate badges, workspace path, action buttons (`Approve -> Done` or `Approve & Build (prod) -> Done`, `Move -> To-Do`, `Delete`), live execution pipeline stepper, model badge (`🤖`), timestamps, runtime, and a 4-tile KPI strip (`ITERATION & TIME`, `REVIEW & PLAN`, `TRACE`, `USAGE & COST`).
 - **Overview Tab**:
-  - **Outcome Card**: Always surfaced at the top with color-coded **Files Changed** chips (`+ created`, `~ modified`, `- deleted` captured via workspace snapshot diffing), **🧪 Automated Test Suite** output box (PASS/FAIL, exit code, duration, command output), full untruncated rendered-Markdown **Review Verdict** (PASS/FAIL + Gap Analysis), and full **Task Completion Summary**.
-  - **Brief & Acceptance Criteria**: Auto-expanded in `To-Do` and `Human Review` with Coding ticket repository/language/test configuration metadata so you can compare Outcome vs. Acceptance Criteria side-by-side without extra clicks.
-  - **Installed Agent Skills**: Clickable chips to inspect snapshotted skill instructions and companion file paths.
-  - **Latest Execution Plan**, **Recent Activity**, and **Review Comments & Rework** (`Comment & Move to To-Do`).
-- **Execution Trace Tab**: Filterable (`All`, `Plans`, `Steps`, `Bash`, `Tests`, `Reviews`, `Memory`, `Errors`), timestamped (`+offset`), with collapsible terminal code boxes and rendered Markdown.
+  - **Data Transform Workbench** *(Data Transform tickets)*: Verification summary, DAG lineage, **📊 Data Output Preview**, persistence warnings, and in-app editable dbt Config/YAML/SQL file browser with YAML lint, Diff, Locks, and direct dbt rerun.
+  - **Outcome Card**: Color-coded **Files Changed** chips (with clickable in-app file/report preview), **🧪 Automated Test Suite** output, **📊 Research Quality Scorecard** (`Relevancy`, `Completeness`, `Accuracy`), full rendered-Markdown **Review Verdict** + Gap Analysis, and **Task Completion Summary**.
+  - **Brief & Acceptance Criteria**, **Installed Agent Skills**, **Latest Execution Plan**, **Recent Activity**, and **Review Comments & Rework**.
+- **Execution Trace Tab**: Filterable (`All`, `Plans`, `Steps`, `Bash`, `SAG2`, `DBT`, `Tests`, `Reviews`, `Memory`, `Errors`), timestamped (`+offset`), with collapsible terminal boxes and rendered Markdown.
 - **Memory Tab & Global Memory Explorer**: Persistent bitemporal long-term memory backed by `grit-core` (`memory.db`) across `global`, `workspace:{hash}`, and `ticket:{id}` namespaces, with automatic consolidation on `Done`, human-comment lesson distillation/supersession, and deduplicated `status_change` entries.
-- **Agent Chat Tab**: Interactive per-ticket chat grounded in ticket state, memory, and workspace without moving the ticket column, with full Markdown rendering (headings, nested inline code, task checkboxes `☑`/`☐`, tables, fenced code blocks, and formatted tool summaries).
+- **Agent Chat Tab**: Interactive per-ticket chat grounded in ticket state, memory, and workspace without moving the ticket column, with full Markdown rendering.
 
 ### Scope Cutline
 - **Ported natively to Rust**: Core state/auth/config, agent loop/bash/compaction/hooks/snapshots, wire providers/WS/MCP/workbench/gitflow/PTY/HTML preview, controller/server/daemon/CLI/ACP v1, optional TUI (`--features tui`), and native GPUI Kanban GUI (`--features gui`).
@@ -120,7 +149,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - **Requirement Coverage**: `46/46` (`100%`) `REQ-*` clauses mapped to `50` `TC-*` test cases in [`sdd/tests/traceability.md`](sdd/tests/traceability.md).
 - **Test Status**:
   - Core & Conformance: `54 passed, 0 failed` (`46` slice conformance tests + `3` `proptest` suites + `5` real-binary end-to-end tests in `e2e_workflows.rs`) + `1` `#[ignore]` differential parity test (`TC-04-009`).
-  - Kanban GUI (`freehand-gui`): `45 passed, 0 failed` (`21` unit tests covering coding repo cloning/detection/testing, language best-practice skills, Markdown rendering, text input, and `grit-core` memory + `24` end-to-end Kanban workflow integration tests).
+  - Kanban GUI (`freehand-gui`): `82 passed, 0 failed` (`48` unit tests covering Coding repo cloning/testing, Research doc ingestion/SAG v2/scoring, Data Transform dbt v2.0 Fusion parsing/YAML lint/policy gates/diff/locks, skills, Markdown, text input, and `grit-core` memory + `34` end-to-end Kanban workflow integration tests across all 4 task types).
 
 ## License
 
