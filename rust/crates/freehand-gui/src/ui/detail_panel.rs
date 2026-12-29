@@ -54,6 +54,7 @@ pub enum TraceFilter {
     Steps,
     Tools,
     SagSearch,
+    DataTransform,
     Tests,
     Reviews,
     Memory,
@@ -61,12 +62,13 @@ pub enum TraceFilter {
 }
 
 impl TraceFilter {
-    pub const ALL: [TraceFilter; 9] = [
+    pub const ALL: [TraceFilter; 10] = [
         TraceFilter::All,
         TraceFilter::Plans,
         TraceFilter::Steps,
         TraceFilter::Tools,
         TraceFilter::SagSearch,
+        TraceFilter::DataTransform,
         TraceFilter::Tests,
         TraceFilter::Reviews,
         TraceFilter::Memory,
@@ -80,6 +82,7 @@ impl TraceFilter {
             TraceFilter::Steps => "Steps",
             TraceFilter::Tools => "Bash",
             TraceFilter::SagSearch => "SAG2",
+            TraceFilter::DataTransform => "DBT",
             TraceFilter::Tests => "Tests",
             TraceFilter::Reviews => "Reviews",
             TraceFilter::Memory => "Memory",
@@ -94,6 +97,7 @@ impl TraceFilter {
             TraceFilter::Steps => matches!(kind, TraceKind::Step | TraceKind::StatusChange),
             TraceFilter::Tools => matches!(kind, TraceKind::ToolCall | TraceKind::ToolOutput),
             TraceFilter::SagSearch => matches!(kind, TraceKind::SagSearch),
+            TraceFilter::DataTransform => matches!(kind, TraceKind::DataTransform),
             TraceFilter::Tests => matches!(kind, TraceKind::TestRun),
             TraceFilter::Reviews => matches!(
                 kind,
@@ -123,6 +127,13 @@ pub struct DetailPanelState {
     pub preview_file_rel_path: Option<String>,
     pub preview_file_content: Option<Result<crate::research::FilePreviewContent, String>>,
     pub preview_scroll: ScrollHandle,
+    // In-app editable dbt Config / YAML / SQL file editor state
+    pub editing_file_rel_path: Option<String>,
+    pub file_editor_input: Entity<TextInput>,
+    pub file_editor_original: String,
+    pub file_editor_notice: Option<String>,
+    pub file_editor_error: Option<String>,
+    pub dbt_rerun_busy: bool,
     pub expanded_skill_id: Option<String>,
     pub expanded_traces: HashSet<usize>,
     pub expanded_chat_tools: HashSet<String>,
@@ -165,6 +176,15 @@ impl DetailPanelState {
                 1,
             )
         });
+        let file_editor_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "Select a dbt config, YAML, policy, or SQL file above to review & edit...",
+                true,
+                16,
+            )
+            .with_fixed_lines(16)
+        });
         Self {
             ticket_id,
             active_tab: DetailTab::Overview,
@@ -183,6 +203,12 @@ impl DetailPanelState {
             preview_file_rel_path: None,
             preview_file_content: None,
             preview_scroll: ScrollHandle::new(),
+            editing_file_rel_path: None,
+            file_editor_input,
+            file_editor_original: String::new(),
+            file_editor_notice: None,
+            file_editor_error: None,
+            dbt_rerun_busy: false,
             expanded_skill_id: None,
             expanded_traces: HashSet::new(),
             expanded_chat_tools: HashSet::new(),
@@ -377,6 +403,55 @@ pub fn render_detail_panel(
                                                     .child(paths_badge),
                                             )
                                         })
+                                        .when_some(ticket.data_transform_config(), |row, dt| {
+                                            let paths_badge = format!(
+                                                "🗄 {} → {} ({})",
+                                                dt.data_source,
+                                                dt.catalog_name,
+                                                dt.dbt_target.label()
+                                            );
+                                            let gated = ticket.requires_prod_approval();
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgba(0xf59e0b22))
+                                                    .border_1()
+                                                    .border_color(rgba(0xf59e0b66))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xfcd34d))
+                                                    .child("🔄 Data Transform"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgba(0xf59e0b14))
+                                                    .border_1()
+                                                    .border_color(rgba(0xf59e0b44))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xfde68a))
+                                                    .child(paths_badge),
+                                            )
+                                            .when(gated, |r| {
+                                                r.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .bg(rgba(0xf59e0b33))
+                                                        .border_1()
+                                                        .border_color(rgb(0xf59e0b))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0xfde68a))
+                                                        .child("🛡 Policy Gate"),
+                                                )
+                                            })
+                                        })
                                         .child(
                                             div()
                                                 .max_w(px(360.0))
@@ -402,18 +477,39 @@ pub fn render_detail_panel(
                                         .items_center()
                                         .gap_2()
                                         .when(ticket.column == Column::HumanReview, |this| {
-                                            this.child(action_btn(
-                                                "approve-done-btn",
-                                                "Approve -> Done",
-                                                0x059669,
-                                                cx.listener(move |app, _, _, cx| {
-                                                    app.move_ticket_and_sync(
-                                                        &tid_approve,
-                                                        Column::Done,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ))
+                                            if ticket.requires_prod_approval() {
+                                                let tid_prod = tid_approve.clone();
+                                                let busy = panel.dbt_rerun_busy;
+                                                this.child(action_btn(
+                                                    "approve-prod-build-btn",
+                                                    if busy {
+                                                        "Building prod…"
+                                                    } else {
+                                                        "Approve & Build (prod) -> Done"
+                                                    },
+                                                    0xd97706,
+                                                    cx.listener(move |app, _, _, cx| {
+                                                        app.save_and_rerun_dbt_build(
+                                                            tid_prod.clone(),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ))
+                                            } else {
+                                                this.child(action_btn(
+                                                    "approve-done-btn",
+                                                    "Approve -> Done",
+                                                    0x059669,
+                                                    cx.listener(move |app, _, _, cx| {
+                                                        app.move_ticket_and_sync(
+                                                            &tid_approve,
+                                                            Column::Done,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ))
+                                            }
                                         })
                                         .when(
                                             matches!(
@@ -642,6 +738,7 @@ pub fn render_detail_panel(
                                 stage,
                                 ticket.active_stage_detail.as_deref(),
                                 ticket.is_research(),
+                                ticket.is_data_transform(),
                                 show_clone,
                                 show_tests,
                             ))
@@ -773,7 +870,8 @@ fn render_overview_tab(
         || ticket.latest_review_result.is_some()
         || ticket.latest_test_evaluation.is_some()
         || ticket.latest_research_quality.is_some()
-        || ticket.latest_research_metrics.is_some();
+        || ticket.latest_research_metrics.is_some()
+        || ticket.latest_data_transform_metrics.is_some();
 
     div()
         .relative()
@@ -797,6 +895,10 @@ fn render_overview_tab(
                 .flex()
                 .flex_col()
                 .gap_4()
+        // 0. Data Transformation Verification, Lineage & In-App Editable dbt Config/YAML/SQL Workbench
+        .when(ticket.is_data_transform(), |this| {
+            this.child(render_data_transform_workbench(panel, ticket, cx))
+        })
         // 1. Unified Outcome Hero Card (Files Changed + Automated Tests + Full Review Verdict + Full Completion Summary)
         .when(has_outcome, |this| {
             let (accent_hex, badge) = match &ticket.latest_review_result {
@@ -1525,12 +1627,19 @@ fn render_overview_tab(
                     Some(lang) => format!("Coding • {}", lang.short_label()),
                     None => "Coding".to_string(),
                 })
-                .or_else(|| ticket.research_config().map(|_| "Research • SAG v2".to_string())),
+                .or_else(|| ticket.research_config().map(|_| "Research • SAG v2".to_string()))
+                .or_else(|| {
+                    ticket
+                        .data_transform_config()
+                        .map(|dt| format!("Data Transform • {}", dt.catalog_backend.short_label()))
+                }),
             &brief_summary,
             if ticket.is_coding() {
                 0x10b981
             } else if ticket.is_research() {
                 0xa855f7
+            } else if ticket.is_data_transform() {
+                0xf59e0b
             } else {
                 0x94a3b8
             },
@@ -1541,6 +1650,63 @@ fn render_overview_tab(
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .when_some(ticket.data_transform_config(), |body, dt| {
+                        body.child(
+                            div()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(rgb(0x0f172a))
+                                .border_1()
+                                .border_color(rgba(0xf59e0b55))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xfcd34d))
+                                        .child("🔄 Data Transformation Configuration (dbt v2.0 + DuckDB)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child(format!(
+                                            "Source (read-only): {}  •  dbt Project: {} (`{}`)",
+                                            dt.data_source, dt.project_name, dt.dbt_project_dir
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child(format!(
+                                            "Catalog: {} ({})  •  Lake Output: {}  •  Target: {}",
+                                            dt.catalog_backend.short_label(),
+                                            dt.catalog_name,
+                                            dt.output_lake_dir,
+                                            dt.dbt_target.label()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x94a3b8))
+                                        .child(format!(
+                                            "Kind: {}  •  Layer: {}  •  Materialization: {}  •  Tests: {}",
+                                            dt.task_kind.label(),
+                                            dt.layer.label(),
+                                            dt.materialization.label(),
+                                            if dt.required_tests.is_empty() {
+                                                "none".to_string()
+                                            } else {
+                                                dt.required_tests.join(", ")
+                                            }
+                                        )),
+                                ),
+                        )
+                    })
                     .when_some(ticket.coding_config(), |body, coding| {
                         let lang_label = coding
                             .effective_language()
@@ -2329,6 +2495,12 @@ fn render_trace_tab(
             .trace
             .iter()
             .any(|e| matches!(e.kind, TraceKind::SagSearch));
+    let show_dbt_filter = ticket.is_data_transform()
+        || panel.trace_filter == TraceFilter::DataTransform
+        || ticket
+            .trace
+            .iter()
+            .any(|e| matches!(e.kind, TraceKind::DataTransform));
 
     div()
         .flex_1()
@@ -2351,6 +2523,7 @@ fn render_trace_tab(
                         .into_iter()
                         .filter(|f| *f != TraceFilter::Tests || show_tests_filter)
                         .filter(|f| *f != TraceFilter::SagSearch || show_sag2_filter)
+                        .filter(|f| *f != TraceFilter::DataTransform || show_dbt_filter)
                         .enumerate()
                         .map(|(i, f)| {
                         let active = panel.trace_filter == f;
@@ -2877,10 +3050,393 @@ fn render_trace_card(
         })
 }
 
+fn render_data_transform_workbench(
+    panel: &DetailPanelState,
+    ticket: &Ticket,
+    cx: &mut Context<KanbanApp>,
+) -> impl IntoElement {
+    let dt_cfg = ticket.data_transform.clone().unwrap_or_default();
+    let dbt_files = crate::data_transform::list_dbt_workspace_files(&ticket.workspace_dir, &dt_cfg);
+    let metrics = ticket.latest_data_transform_metrics.as_ref();
+    let tid_save = ticket.id.clone();
+    let tid_rerun_dbt = ticket.id.clone();
+    let tid_rerun_agent = ticket.id.clone();
+    let ws_for_files = ticket.workspace_dir.clone();
+
+    let is_dirty = panel.editing_file_rel_path.is_some()
+        && panel.file_editor_input.read(cx).text() != panel.file_editor_original;
+    let busy = panel.dbt_rerun_busy;
+
+    let config_files: Vec<_> = dbt_files
+        .iter()
+        .filter(|f| f.kind == crate::data_transform::DbtProjectFileKind::ConfigAndPolicy)
+        .cloned()
+        .collect();
+    let yaml_files: Vec<_> = dbt_files
+        .iter()
+        .filter(|f| f.kind == crate::data_transform::DbtProjectFileKind::YamlSourceOrTest)
+        .cloned()
+        .collect();
+    let sql_files: Vec<_> = dbt_files
+        .iter()
+        .filter(|f| f.kind == crate::data_transform::DbtProjectFileKind::SqlModel)
+        .cloned()
+        .collect();
+
+    div()
+        .flex_shrink_0()
+        .p_4()
+        .rounded_lg()
+        .bg(rgb(0x1e293b))
+        .border_1()
+        .border_color(rgba(0xf59e0b66))
+        .flex()
+        .flex_col()
+        .gap_3()
+        // Header + Verification Badges
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xfcd34d))
+                        .child("🔄 dbt v2.0 Verification, Lineage & Config Editor"),
+                )
+                .when_some(metrics, |row, m| {
+                    let ok = m.all_checks_passed();
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(if ok { rgba(0x10b98122) } else { rgba(0xef444422) })
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if ok { rgb(0x6ee7b7) } else { rgb(0xfca5a5) })
+                                    .child(if ok {
+                                        format!(
+                                            "✓ dbt {} PASS ({} models, {} tests)",
+                                            m.target_executed, m.models_built, m.tests_passed
+                                        )
+                                    } else {
+                                        format!(
+                                            "✗ dbt {} FAIL ({} err)",
+                                            m.target_executed, m.tests_failed
+                                        )
+                                    }),
+                            ),
+                    )
+                }),
+        )
+        // Metrics & Lineage summary
+        .when_some(metrics, |card, m| {
+            let stages_line = format!(
+                "Parse: {}  •  Compile: {}  •  Build: {}  •  dbt: {}  •  DuckDB: {}",
+                if m.parse_passed { "✓" } else { "✗" },
+                if m.compile_passed { "✓" } else { "✗" },
+                if m.build_passed { "✓" } else { "✗" },
+                m.dbt_version.as_deref().unwrap_or("—"),
+                m.duckdb_version.as_deref().unwrap_or("—"),
+            );
+            card.child(
+                div()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(rgb(0x0f172a))
+                    .border_1()
+                    .border_color(rgb(0x334155))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(div().text_xs().text_color(rgb(0xcbd5e1)).child(stages_line))
+                    .when(!m.policy_gate_reasons.is_empty(), |box_d| {
+                        box_d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgba(0xf59e0b22))
+                                .text_xs()
+                                .text_color(rgb(0xfde68a))
+                                .child(format!(
+                                    "🛡 Policy Gate: {}",
+                                    m.policy_gate_reasons.join(" | ")
+                                )),
+                        )
+                    })
+                    .when(!m.lineage_edges.is_empty(), |box_d| {
+                        let lineage_preview = m
+                            .lineage_edges
+                            .iter()
+                            .take(8)
+                            .map(|e| format!("{} → {}", e.upstream, e.downstream))
+                            .collect::<Vec<_>>()
+                            .join("   |   ");
+                        box_d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x7dd3fc))
+                                .child(format!("DAG Lineage: {lineage_preview}")),
+                        )
+                    })
+                    .when(!m.output_parquet_files.is_empty(), |box_d| {
+                        box_d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x6ee7b7))
+                                .child(format!(
+                                    "Parquet Outputs ({}): {}",
+                                    m.output_parquet_files.len(),
+                                    m.output_parquet_files
+                                        .iter()
+                                        .take(6)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )),
+                        )
+                    })
+                    .when_some(m.audit_log_ref.clone(), |box_d, audit_ref| {
+                        box_d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x94a3b8))
+                                .child(format!("Audit Journal: {audit_ref}")),
+                        )
+                    }),
+            )
+        })
+        // File Browser: Config & Policy, YAML Sources & Tests, SQL Models
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xe2e8f0))
+                        .child(format!(
+                            "📁 dbt Config, YAML & SQL Files ({}) — click any file to review, edit & rerun",
+                            dbt_files.len()
+                        )),
+                )
+                .when(dbt_files.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x64748b))
+                            .child("No dbt config/YAML/SQL files generated yet."),
+                    )
+                })
+                .when(!config_files.is_empty(), |d| {
+                    d.child(render_dbt_file_chip_group(
+                        "Config & Policy",
+                        &config_files,
+                        panel.editing_file_rel_path.as_deref(),
+                        &ws_for_files,
+                        0xf59e0b,
+                        cx,
+                    ))
+                })
+                .when(!yaml_files.is_empty(), |d| {
+                    d.child(render_dbt_file_chip_group(
+                        "YAML Sources & Tests",
+                        &yaml_files,
+                        panel.editing_file_rel_path.as_deref(),
+                        &ws_for_files,
+                        0xa855f7,
+                        cx,
+                    ))
+                })
+                .when(!sql_files.is_empty(), |d| {
+                    d.child(render_dbt_file_chip_group(
+                        "SQL Models",
+                        &sql_files,
+                        panel.editing_file_rel_path.as_deref(),
+                        &ws_for_files,
+                        0x38bdf8,
+                        cx,
+                    ))
+                }),
+        )
+        // In-App Editable File Editor
+        .when_some(panel.editing_file_rel_path.clone(), |card, rel_path| {
+            card.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x0f172a))
+                    .border_1()
+                    .border_color(if is_dirty { rgb(0xf59e0b) } else { rgb(0x334155) })
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf8fafc))
+                                            .child(format!("Editing: {rel_path}")),
+                                    )
+                                    .when(is_dirty, |r| {
+                                        r.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(rgba(0xf59e0b22))
+                                                .text_xs()
+                                                .text_color(rgb(0xfcd34d))
+                                                .child("● Unsaved changes"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(action_btn(
+                                        "dt-editor-save-btn",
+                                        "💾 Save",
+                                        0x0284c7,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.save_detail_file_edits(tid_save.clone(), cx);
+                                        }),
+                                    ))
+                                    .child(action_btn(
+                                        "dt-editor-revert-btn",
+                                        "↩ Revert",
+                                        0x334155,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.revert_detail_file_edits(cx);
+                                        }),
+                                    ))
+                                    .child(action_btn(
+                                        "dt-editor-rerun-dbt-btn",
+                                        if busy {
+                                            "Running dbt…"
+                                        } else {
+                                            "▶ Save & Rerun dbt Build"
+                                        },
+                                        0x059669,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.save_and_rerun_dbt_build(
+                                                tid_rerun_dbt.clone(),
+                                                false,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(action_btn(
+                                        "dt-editor-rerun-agent-btn",
+                                        "🔁 Save & Rerun Agent -> To-Do",
+                                        0x6d28d9,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.save_and_rerun_agent_with_edits(
+                                                tid_rerun_agent.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(panel.file_editor_input.clone()),
+            )
+        })
+        .when_some(panel.file_editor_notice.clone(), |d, note| {
+            d.child(div().text_xs().text_color(rgb(0x6ee7b7)).child(note))
+        })
+        .when_some(panel.file_editor_error.clone(), |d, err| {
+            d.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err))
+        })
+}
+
+fn render_dbt_file_chip_group(
+    title: &'static str,
+    files: &[crate::data_transform::DbtProjectFile],
+    active_rel_path: Option<&str>,
+    workspace_dir: &std::path::Path,
+    accent_hex: u32,
+    cx: &mut Context<KanbanApp>,
+) -> impl IntoElement {
+    let ws = workspace_dir.to_path_buf();
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_xs().text_color(rgb(0x94a3b8)).child(title))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1p5()
+                .children(files.iter().enumerate().map(|(ix, file)| {
+                    let is_open = active_rel_path == Some(file.rel_path.as_str());
+                    let rel = file.rel_path.clone();
+                    let ws_click = ws.clone();
+                    div()
+                        .id(gpui::SharedString::from(format!("dbt-file-{title}-{ix}")))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(if is_open { rgb(0x334155) } else { rgb(0x0f172a) })
+                        .border_1()
+                        .border_color(if is_open {
+                            rgb(accent_hex)
+                        } else {
+                            rgb(0x334155)
+                        })
+                        .hover(|s| s.border_color(rgb(accent_hex)))
+                        .text_xs()
+                        .text_color(if is_open {
+                            rgb(0xf8fafc)
+                        } else {
+                            rgb(0xcbd5e1)
+                        })
+                        .cursor_pointer()
+                        .child(file.display_name.clone())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.open_detail_file_editor(ws_click.clone(), rel.clone(), cx);
+                            }),
+                        )
+                })),
+        )
+}
+
 fn render_live_pipeline_stepper(
     active: RunStage,
     stage_detail: Option<&str>,
     is_research: bool,
+    is_data_transform: bool,
     show_clone: bool,
     show_tests: bool,
 ) -> impl IntoElement {
@@ -2891,6 +3447,12 @@ fn render_live_pipeline_stepper(
         steps.push((RunStage::Retrieving.step_index(), "Retrieve"));
         steps.push((RunStage::Drafting.step_index(), "Write"));
         steps.push((RunStage::SelfReviewing.step_index(), "Evaluate"));
+        steps.push((RunStage::AgentReviewing.step_index(), "Review"));
+    } else if is_data_transform {
+        steps.push((RunStage::Installing.step_index(), "Install"));
+        steps.push((RunStage::Discovering.step_index(), "Discover"));
+        steps.push((RunStage::Generating.step_index(), "Generate"));
+        steps.push((RunStage::Compiling.step_index(), "Compile"));
         steps.push((RunStage::AgentReviewing.step_index(), "Review"));
     } else {
         if show_clone {

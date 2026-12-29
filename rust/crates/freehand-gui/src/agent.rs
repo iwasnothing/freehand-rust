@@ -809,6 +809,11 @@ pub async fn run_execution_agent(
         return;
     }
 
+    if initial_ticket.is_data_transform() {
+        run_data_transform_execution_agent(store, client, initial_ticket, cfg, token, run_id).await;
+        return;
+    }
+
     // --- PHASE 0: CODING REPOSITORY CLONE & LANGUAGE AUTO-SETUP ---
     if let Some(coding) = initial_ticket.coding_config().cloned() {
         let needs_clone = coding
@@ -1514,6 +1519,11 @@ pub async fn run_review_agent(
 
     if ticket.is_research() {
         run_research_review_agent(store, client, ticket, cfg, token, run_id).await;
+        return;
+    }
+
+    if ticket.is_data_transform() {
+        run_data_transform_review_agent(store, client, ticket, cfg, token, run_id).await;
         return;
     }
 
@@ -2344,6 +2354,7 @@ pub struct TicketDraftRequest {
     pub task_type: TaskType,
     pub coding: Option<CodingTicketConfig>,
     pub research: Option<crate::research::ResearchTicketConfig>,
+    pub data_transform: Option<crate::data_transform::DataTransformTicketConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2480,6 +2491,14 @@ pub async fn generate_ticket_draft(
          2. `acceptance_criteria`: 3-5 concise, verifiable Markdown bullet items (`- ...`) covering inline source citations (`[P-xxxx | filename]`), completeness of the Required Sections, honest gap reporting when source docs lack data, and writing the report to the configured output path.\n\
          Respond with ONLY a valid JSON object: {\"description\": \"...\", \"acceptance_criteria\": \"...\"}. \
          Do not wrap the response in extra prose outside the JSON object."
+    } else if req.task_type == TaskType::DataTransform {
+        "You are a concise analytics engineer drafting a Kanban dbt v2.0 + DuckDB Data Transformation Ticket. \
+         Stay tightly scoped to the user's Objective and provided data source schemas:\n\
+         Write:\n\
+         1. `description`: a crisp 5-8 line Transformation Logic & Business Rules specification covering source tables, staging cleanup/casts, mart joins/aggregations, grain keys, and required dbt configs/YAML/SQL files.\n\
+         2. `acceptance_criteria`: 3-5 concise, verifiable Markdown bullet items (`- ...`) covering dbt v2.0 config/YAML/SQL generation, `dbt parse --write-index --no-write-json`, `dbt compile`, `dbt build --target dev` passing with 0 test failures, and read-only raw data compliance.\n\
+         Respond with ONLY a valid JSON object: {\"description\": \"...\", \"acceptance_criteria\": \"...\"}. \
+         Do not wrap the response in extra prose outside the JSON object."
     } else {
         "You are a concise software engineer drafting a Kanban task ticket for an autonomous coding agent. \
          Stay STRICTLY scoped to the user's Objective:\n\
@@ -2492,8 +2511,16 @@ pub async fn generate_ticket_draft(
          Do not wrap the response in extra prose outside the JSON object."
     };
 
-    let task_type_block = match (req.task_type, req.coding.as_ref(), req.research.as_ref()) {
-        (TaskType::Research, _, Some(r)) => {
+    let task_type_block = match (
+        req.task_type,
+        req.coding.as_ref(),
+        req.research.as_ref(),
+        req.data_transform.as_ref(),
+    ) {
+        (TaskType::DataTransform, _, _, Some(dt)) => {
+            format_data_transform_spec_block(&req.workspace_dir, dt)
+        }
+        (TaskType::Research, _, Some(r), _) => {
             let summary = crate::research::scan_source_docs_summary(
                 &req.workspace_dir,
                 &r.source_docs_subfolder,
@@ -2526,7 +2553,7 @@ pub async fn generate_ticket_draft(
                 r.resolve_report_rel_path(&objective)
             )
         }
-        (TaskType::Coding, Some(c), _) => {
+        (TaskType::Coding, Some(c), _, _) => {
             let repo = c
                 .repo_url
                 .as_deref()
@@ -2547,13 +2574,16 @@ pub async fn generate_ticket_draft(
                 }
             )
         }
-        (TaskType::Coding, None, _) => {
+        (TaskType::Coding, None, _, _) => {
             "Task Type: Coding\nEvaluation Policy: Must run and pass all tests".to_string()
         }
-        (TaskType::Research, _, None) => {
+        (TaskType::Research, _, None, _) => {
             "Task Type: Research Report (Agentic SAG v2 golden-source retrieval)".to_string()
         }
-        (TaskType::General, _, _) => "Task Type: General".to_string(),
+        (TaskType::DataTransform, _, _, None) => {
+            "Task Type: Data Transformation (dbt v2.0 + DuckDB + DuckLake/Parquet)".to_string()
+        }
+        (TaskType::General, _, _, _) => "Task Type: General".to_string(),
     };
 
     let prompt = format!(
@@ -3580,6 +3610,815 @@ async fn run_research_review_agent(
                 summary_detail: scores.gap_analysis,
             },
         );
+    }
+}
+
+// ============================================================================
+// Data Transformation Workflow (dbt v2.0 + DuckDB + DuckLake / Parquet)
+// ============================================================================
+
+fn format_data_transform_spec_block(
+    workspace_dir: &std::path::Path,
+    dt: &crate::data_transform::DataTransformTicketConfig,
+) -> String {
+    let summary = crate::data_transform::scan_data_sources_summary(workspace_dir, &dt.data_source);
+    let source_files = if summary.resolved_files.is_empty() && summary.remote_uris.is_empty() {
+        "(none detected yet)".to_string()
+    } else {
+        let mut all = summary.resolved_files.clone();
+        all.extend(summary.remote_uris.clone());
+        all.join(", ")
+    };
+
+    let schemas_block = if dt.cached_schemas.is_empty() {
+        "(not yet inspected)".to_string()
+    } else {
+        dt.cached_schemas
+            .iter()
+            .map(|ds| {
+                let cols = ds
+                    .columns
+                    .iter()
+                    .map(|c| format!("{} ({})", c.name, c.data_type))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("- {} [{} | {}]: {}", ds.dataset_name, ds.format, ds.source_path, cols)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let target_models = if dt.target_models.is_empty() {
+        "(derive from objective & source datasets)".to_string()
+    } else {
+        dt.target_models.join(", ")
+    };
+    let primary_keys = if dt.primary_keys.is_empty() {
+        "(infer from schema & business grain)".to_string()
+    } else {
+        dt.primary_keys.join(", ")
+    };
+    let required_tests = if dt.required_tests.is_empty() {
+        "unique, not_null".to_string()
+    } else {
+        dt.required_tests.join(", ")
+    };
+    let extra = if dt.extra_constraints.trim().is_empty() {
+        "None".to_string()
+    } else {
+        dt.extra_constraints.trim().to_string()
+    };
+
+    format!(
+        "Task Type: Data Transformation (dbt v2.0 Fusion + DuckDB + {})\n\
+         Data Source (READ-ONLY): `{}`\n\
+         Discovered Source Files / URIs: {source_files}\n\
+         dbt Project Name: `{}`\n\
+         dbt Profile Name: `{}`\n\
+         dbt Project Folder: `{}`\n\
+         Catalog Backend: {} (`{}`)\n\
+         Catalog Name: `{}`\n\
+         Output Lake / Warehouse Path: `{}`\n\
+         Catalog Metadata / REST URI: `{}`\n\
+         Task Kind: {}\n\
+         Target Models: {target_models}\n\
+         Layer: {}\n\
+         Default Materialization: {}\n\
+         Primary / Grain Keys: {primary_keys}\n\
+         Target Environment: `{}`{}\n\
+         Required Data Quality Tests: {required_tests}\n\
+         Extra Constraints / Custom Rules: {extra}\n\
+         Inspected Source Schemas (DuckDB):\n{schemas_block}",
+        dt.catalog_backend.label(),
+        dt.data_source,
+        dt.project_name,
+        dt.profile_name,
+        dt.dbt_project_dir,
+        dt.catalog_backend.label(),
+        dt.catalog_backend.dbt_catalog_type(),
+        dt.catalog_name,
+        dt.output_lake_dir,
+        dt.catalog_metadata_or_uri,
+        dt.task_kind.label(),
+        dt.layer.label(),
+        dt.materialization.label(),
+        dt.dbt_target.label(),
+        if dt.requires_human_approval() {
+            " (POLICY GATE: do NOT run --target prod during execution; validate with --target dev)"
+        } else {
+            ""
+        },
+    )
+}
+
+async fn run_data_transform_bash_async(
+    cwd: PathBuf,
+    cmd: String,
+    timeout_s: i64,
+    out_file: PathBuf,
+    dt_cfg: crate::data_transform::DataTransformTicketConfig,
+) -> String {
+    match crate::data_transform::evaluate_policy_command(&cmd, &cwd, &dt_cfg) {
+        crate::data_transform::PolicyDecision::Deny(reason) => {
+            return format!("[POLICY DENIED] {reason}");
+        }
+        crate::data_transform::PolicyDecision::RequireApproval(reason) => {
+            return format!(
+                "[POLICY GATE: APPROVAL REQUIRED] {reason} Use `--target dev` during agent execution; prod promotion happens in Human Review."
+            );
+        }
+        crate::data_transform::PolicyDecision::Allow => {}
+    }
+
+    let ext_path = crate::data_transform::extended_tool_path();
+    let wrapped_cmd = if cfg!(windows) {
+        cmd
+    } else {
+        let escaped_path = ext_path.replace('\'', "'\\''");
+        format!("export PATH='{escaped_path}'; {cmd}")
+    };
+
+    run_bash_async(cwd, wrapped_cmd, timeout_s, out_file).await
+}
+
+async fn run_data_transform_execution_agent(
+    store: BoardStore,
+    client: Arc<dyn LlmClient>,
+    ticket: Ticket,
+    cfg: KanbanConfig,
+    token: String,
+    run_id: String,
+) {
+    let ticket_id = ticket.id.clone();
+    let mut dt_cfg = ticket.data_transform.clone().unwrap_or_default();
+    let ws = ticket.workspace_dir.clone();
+    let log_dir = store.kanban_dir().join("logs").join(&ticket_id);
+    let _ = std::fs::create_dir_all(&log_dir);
+    let transcript_path = log_dir.join("data_transform_transcript.json");
+
+    // --- PHASE 0: TOOLCHAIN CHECK / AUTO-INSTALL (NO SILENT FALLBACK) ---
+    let _ = store.set_active_stage_with_detail(
+        &ticket_id,
+        &run_id,
+        RunStage::Installing,
+        Some("Checking dbt v2.0 & DuckDB CLI binaries…".into()),
+    );
+
+    let auto_install = dt_cfg.auto_install_tools;
+    let toolchain_res = tokio::task::spawn_blocking(move || {
+        if auto_install {
+            crate::data_transform::ensure_data_toolchain()
+        } else {
+            let status = crate::data_transform::detect_data_toolchain();
+            if status.both_installed() {
+                Ok(status)
+            } else {
+                Err(format!(
+                    "Missing required data toolchain (auto-install disabled): dbt={:?}, duckdb={:?}. Enable Auto-install or click 'Install dbt v2 & DuckDB'.",
+                    status.dbt_path, status.duckdb_path
+                ))
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Toolchain check task panicked: {e}")));
+
+    let toolchain = match toolchain_res {
+        Ok(status) => {
+            let _ = store.append_trace(
+                &ticket_id,
+                Some(&run_id),
+                0,
+                TraceKind::DataTransform,
+                "dbt v2.0 & DuckDB toolchain ready",
+                format!(
+                    "dbt: {}\nduckdb: {}",
+                    status.dbt_version.as_deref().unwrap_or("installed"),
+                    status.duckdb_version.as_deref().unwrap_or("installed")
+                ),
+            );
+            status
+        }
+        Err(err) => {
+            let _ = store.append_trace(
+                &ticket_id,
+                Some(&run_id),
+                0,
+                TraceKind::Error,
+                "dbt v2.0 / DuckDB toolchain unavailable",
+                err.clone(),
+            );
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::Blocked,
+                    blocked_reason: Some(format!("Data toolchain installation failed: {err}")),
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Blocked: dbt v2.0 / DuckDB missing".into(),
+                    summary_detail: err,
+                },
+            );
+            return;
+        }
+    };
+
+    // --- PHASE 1: DISCOVER SCHEMAS VIA DUCKDB ---
+    let _ = store.set_active_stage_with_detail(
+        &ticket_id,
+        &run_id,
+        RunStage::Discovering,
+        Some(format!("Inspecting schemas under `{}` via DuckDB…", dt_cfg.data_source)),
+    );
+    let ws_disc = ws.clone();
+    let src_disc = dt_cfg.data_source.clone();
+    let schema_res = tokio::task::spawn_blocking(move || {
+        crate::data_transform::inspect_data_source_schemas(&ws_disc, &src_disc)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Schema discovery join error: {e}")));
+
+    match schema_res {
+        Ok(schemas) => {
+            let summary_lines = schemas
+                .iter()
+                .map(|s| format!("- {} ({}, {} cols)", s.dataset_name, s.format, s.columns.len()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            dt_cfg.cached_schemas = schemas.clone();
+            let _ = store.set_data_transform_cached_schemas(&ticket_id, &run_id, schemas);
+            let _ = store.append_trace(
+                &ticket_id,
+                Some(&run_id),
+                0,
+                TraceKind::DataTransform,
+                "Discovered source dataset schemas",
+                summary_lines,
+            );
+        }
+        Err(err) => {
+            let _ = store.append_trace(
+                &ticket_id,
+                Some(&run_id),
+                0,
+                TraceKind::System,
+                "Schema discovery note",
+                format!("Proceeding with agent inspection: {err}"),
+            );
+        }
+    }
+
+    let before_head = capture_git_head(&ws);
+    let before_snap = snapshot_workspace_files(&ws);
+
+    let base_prompt = freehand_engine::load_prompt(
+        &transcript_path.to_string_lossy(),
+        r#"{"type":"input_image"}"#,
+        false,
+    );
+    let tools = freehand_engine::tool_specs("user", false);
+
+    let recalled = store
+        .memory()
+        .recall_for_execution_async(ticket.clone())
+        .await;
+    let memory_block = recalled.format_prompt_block();
+    let skills_block = format_installed_skills_block(&ticket.skills);
+
+    let existing_files = crate::data_transform::list_dbt_workspace_files(&ws, &dt_cfg);
+    let existing_files_note = if existing_files.is_empty() {
+        "None yet — generate the complete dbt v2.0 project from scratch.".to_string()
+    } else {
+        let names = existing_files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("Existing dbt files (preserve user manual edits where relevant): {names}")
+    };
+
+    let spec_block = format_data_transform_spec_block(&ws, &dt_cfg);
+    let instructions = format!(
+        "{base_prompt}\n\n\
+         You are an AUTONOMOUS DATA TRANSFORMATION ENGINEER working with native dbt v2.0 (Fusion) and DuckDB.\n\
+         Toolchain verified: dbt={} | duckdb={}.\n\
+         Your job is to generate ALL required dbt v2.0 project configuration, YAML, policy, and SQL model files directly from the user's specification below:\n\
+         - `{}/dbt_project.yml` (include `flags: {{ use_catalogs_v2: true }}` when using DuckLake or Iceberg REST)\n\
+         - `{}/profiles.yml` (DuckDB ADBC `type: duckdb`, `path: \":memory:\"`, `outputs: {{ dev: ..., prod: ... }}`)\n\
+         - `{}/catalogs.yml` (matching the chosen Catalog Backend, Catalog Name, Output Lake Path, and Metadata/REST URI)\n\
+         - `{}/models/sources.yml` (pointing to the read-only raw data source files)\n\
+         - `{}/models/staging/*.sql` and/or `{}/models/marts/*.sql` (clean CTEs, `{{{{ source(...) }}}}`, `{{{{ ref(...) }}}}`)\n\
+         - `{}/models/**/schema.yml` (with all requested data quality tests: unique, not_null, accepted_values, relationships, etc.)\n\
+         - `freehand-config/policy_gates.toml` (documenting read-only raw mount, writable lake/dbt dirs, and prod approval gate)\n\
+         RULES:\n\
+         1. NEVER modify or delete files inside the read-only raw data source (`{}`).\n\
+         2. NEVER execute `dbt build --target prod` (always validate with `--target dev`; prod runs after Human Review approval).\n\
+         3. After generating/editing files, verify with `dbt parse --write-index --no-write-json`, `dbt compile`, and `dbt build --target dev`.",
+        toolchain.dbt_version.as_deref().unwrap_or("dbt v2.0"),
+        toolchain.duckdb_version.as_deref().unwrap_or("duckdb"),
+        dt_cfg.dbt_project_dir,
+        dt_cfg.dbt_project_dir,
+        dt_cfg.dbt_project_dir,
+        dt_cfg.dbt_project_dir,
+        dt_cfg.dbt_project_dir,
+        dt_cfg.dbt_project_dir,
+        dt_cfg.dbt_project_dir,
+        dt_cfg.data_source
+    );
+
+    let max_iters = cfg.max_iterations.max(1);
+    let mut last_error_feedback = ticket.latest_gap_analysis.clone().unwrap_or_default();
+
+    for iteration in 1..=max_iters {
+        let Some(current) = store.get_ticket(&ticket_id) else {
+            return;
+        };
+        if current.active_run_id.as_deref() != Some(run_id.as_str()) {
+            return;
+        }
+        let _ = store.set_iteration(&ticket_id, &run_id, iteration);
+
+        // --- PHASE 2: GENERATE / REFINE DBT CONFIGS, YAML & SQL ---
+        let _ = store.set_active_stage_with_detail(
+            &ticket_id,
+            &run_id,
+            RunStage::Generating,
+            Some(format!("Iteration {iteration}/{max_iters}: generating dbt v2.0 configs, YAML & SQL…")),
+        );
+
+        let user_prompt = format!(
+            "Ticket {ticket_id} (Iteration {iteration}/{max_iters})\n\
+             Objective: {}\n\
+             Transformation Logic & Business Rules:\n{}\n\
+             Acceptance Criteria:\n{}\n\n\
+             {spec_block}\n\n\
+             {existing_files_note}\n\n\
+             Human Review Comments:\n{}\n\n\
+             Previous Error / Gap Feedback:\n{}\n\n\
+             {skills_block}\n\n\
+             {memory_block}\n\n\
+             Use the `bash` tool to create/update all dbt v2.0 config files, YAML files, SQL models, and `freehand-config/policy_gates.toml`, then respond with a concise summary of all generated files.",
+            current.objective,
+            current.description,
+            current.acceptance_criteria,
+            format_comments_block(&current),
+            if last_error_feedback.trim().is_empty() {
+                "None"
+            } else {
+                last_error_feedback.as_str()
+            },
+        );
+
+        let mut items = vec![serde_json::json!({
+            "role": "user",
+            "content": user_prompt
+        })];
+
+        let mut last_reply = String::new();
+        for step in 1..=MAX_EXEC_STEPS_PER_ITER {
+            let resp = match client
+                .invoke(&cfg, &token, &instructions, &items, &tools)
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = store.append_trace(
+                        &ticket_id,
+                        Some(&run_id),
+                        iteration,
+                        TraceKind::Error,
+                        "LLM call failed",
+                        err.clone(),
+                    );
+                    let _ = store.complete_agent_run(
+                        &ticket_id,
+                        &run_id,
+                        RunOutcome {
+                            target_column: Column::Blocked,
+                            blocked_reason: Some(format!("LLM error during dbt generation: {err}")),
+                            increment_rejections: false,
+                            reset_rejections: false,
+                            summary_title: "Blocked: LLM error".into(),
+                            summary_detail: err,
+                        },
+                    );
+                    return;
+                }
+            };
+            record_response_usage(&store, &ticket_id, &cfg, &resp);
+            let (reply_text, tool_calls) = extract_reply_and_tool_calls(&resp);
+            if !reply_text.trim().is_empty() {
+                last_reply = reply_text.clone();
+            }
+            if let Some(arr) = resp.output.as_array() {
+                for item in arr {
+                    items.push(item.clone());
+                }
+            }
+            if tool_calls.is_empty() {
+                break;
+            }
+            for (call_id, cmd, timeout_s) in tool_calls {
+                let _ = store.append_trace(
+                    &ticket_id,
+                    Some(&run_id),
+                    iteration,
+                    TraceKind::ToolCall,
+                    format!("bash (step {step})"),
+                    truncate_utf8(&cmd, TRACE_PREVIEW_BYTES),
+                );
+                let out_file = log_dir.join(format!("dt_iter{iteration}_step{step}.out"));
+                let out = run_data_transform_bash_async(
+                    ws.clone(),
+                    cmd,
+                    timeout_s,
+                    out_file,
+                    dt_cfg.clone(),
+                )
+                .await;
+                let _ = store.append_trace(
+                    &ticket_id,
+                    Some(&run_id),
+                    iteration,
+                    TraceKind::ToolOutput,
+                    format!("bash output (step {step})"),
+                    truncate_utf8(&out, TRACE_PREVIEW_BYTES),
+                );
+                items.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": truncate_utf8(&out, 16_000)
+                }));
+            }
+        }
+
+        // --- PHASE 3: PROGRAMMATIC DBT PARSE -> COMPILE -> BUILD (--target dev) ---
+        let _ = store.set_active_stage_with_detail(
+            &ticket_id,
+            &run_id,
+            RunStage::Compiling,
+            Some("Running dbt parse --write-index, dbt compile, dbt build --target dev…".into()),
+        );
+        let ws_pipe = ws.clone();
+        let cfg_pipe = dt_cfg.clone();
+        let pipe_res = tokio::task::spawn_blocking(move || {
+            crate::data_transform::run_dbt_pipeline(
+                &ws_pipe,
+                &cfg_pipe,
+                Some(crate::data_transform::DbtTarget::Dev),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| crate::data_transform::DbtPipelineResult {
+            error: Some(format!("dbt pipeline task panicked: {e}")),
+            ..Default::default()
+        });
+
+        let _ = store.set_data_transform_metrics(&ticket_id, &run_id, pipe_res.metrics.clone());
+        let _ = store.append_trace(
+            &ticket_id,
+            Some(&run_id),
+            iteration,
+            if pipe_res.metrics.all_checks_passed() {
+                TraceKind::DataTransform
+            } else {
+                TraceKind::Error
+            },
+            format!(
+                "dbt build --target dev: {}",
+                if pipe_res.metrics.all_checks_passed() {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
+            ),
+            truncate_utf8(&pipe_res.combined_log, TRACE_PREVIEW_BYTES),
+        );
+
+        let after_snap = snapshot_workspace_files(&ws);
+        let artifacts = collect_workspace_artifacts(&ws, before_head.as_deref(), &before_snap, &after_snap);
+        let _ = store.set_artifacts(&ticket_id, &run_id, artifacts);
+
+        if pipe_res.metrics.all_checks_passed() {
+            let summary = if last_reply.trim().is_empty() {
+                format!(
+                    "Generated dbt v2.0 project `{}` and passed `dbt parse`, `dbt compile`, and `dbt build --target dev` ({} models, {} tests passed).",
+                    dt_cfg.project_name,
+                    pipe_res.metrics.models_built,
+                    pipe_res.metrics.tests_passed
+                )
+            } else {
+                truncate_utf8(last_reply.trim(), 1200)
+            };
+            let _ = store.set_completion_summary(&ticket_id, &run_id, summary.clone());
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::AgentReview,
+                    blocked_reason: None,
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "dbt dev build passed -> Agent Review".into(),
+                    summary_detail: summary,
+                },
+            );
+            return;
+        }
+
+        // Failed dbt parse/compile/build: feed exact diagnostics back into next iteration.
+        last_error_feedback = format!(
+            "dbt pipeline failed ({}). Exact output:\n{}",
+            pipe_res.error.as_deref().unwrap_or("check errors"),
+            truncate_utf8(&pipe_res.combined_log, 3000)
+        );
+        let _ = store.set_latest_gap(&ticket_id, &run_id, last_error_feedback.clone());
+    }
+
+    let _ = store.complete_agent_run(
+        &ticket_id,
+        &run_id,
+        RunOutcome {
+            target_column: Column::Blocked,
+            blocked_reason: Some(format!(
+                "Exhausted {max_iters} iterations without passing dbt parse/compile/build."
+            )),
+            increment_rejections: false,
+            reset_rejections: false,
+            summary_title: "Blocked: dbt verification failed".into(),
+            summary_detail: last_error_feedback,
+        },
+    );
+}
+
+async fn run_data_transform_review_agent(
+    store: BoardStore,
+    client: Arc<dyn LlmClient>,
+    ticket: Ticket,
+    cfg: KanbanConfig,
+    token: String,
+    run_id: String,
+) {
+    let ticket_id = ticket.id.clone();
+    let dt_cfg = ticket.data_transform.clone().unwrap_or_default();
+    let ws = ticket.workspace_dir.clone();
+
+    let _ = store.set_active_stage_with_detail(
+        &ticket_id,
+        &run_id,
+        RunStage::AgentReviewing,
+        Some("Verifying dbt configs, YAML, SQL, tests, lineage & policy gates…".into()),
+    );
+
+    let ws_pipe = ws.clone();
+    let cfg_pipe = dt_cfg.clone();
+    let pipe_res = tokio::task::spawn_blocking(move || {
+        crate::data_transform::run_dbt_pipeline(
+            &ws_pipe,
+            &cfg_pipe,
+            Some(crate::data_transform::DbtTarget::Dev),
+        )
+    })
+    .await
+    .unwrap_or_else(|e| crate::data_transform::DbtPipelineResult {
+        error: Some(format!("dbt review pipeline panicked: {e}")),
+        ..Default::default()
+    });
+
+    let _ = store.set_data_transform_metrics(&ticket_id, &run_id, pipe_res.metrics.clone());
+    let dbt_files = crate::data_transform::list_dbt_workspace_files(&ws, &dt_cfg);
+    let files_list = dbt_files
+        .iter()
+        .map(|f| format!("- [{}] {}", f.kind.label(), f.rel_path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lineage_list = pipe_res
+        .metrics
+        .lineage_edges
+        .iter()
+        .map(|e| format!("- {} -> {} ({})", e.upstream, e.downstream, e.edge_kind))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let instructions = "You are an INDEPENDENT DATA ENGINEERING REVIEW AGENT for dbt v2.0 + DuckDB.\n\
+        Verify the generated dbt config files, YAML sources/tests, SQL models, lineage, and dbt build results against the Objective and Acceptance Criteria.\n\
+        Respond with ONLY a JSON object:\n\
+        {\"passed\": true|false, \"summary\": \"...\", \"gap_analysis\": \"...\"}";
+
+    let review_prompt = format!(
+        "Ticket {ticket_id}\n\
+         Objective: {}\n\
+         Description:\n{}\n\
+         Acceptance Criteria:\n{}\n\n\
+         dbt Verification:\n\
+         - parse_passed: {}\n\
+         - compile_passed: {}\n\
+         - build_passed: {}\n\
+         - models_built: {}\n\
+         - tests_passed: {}\n\
+         - tests_failed: {}\n\
+         - policy_gate_reasons: {:?}\n\n\
+         Generated dbt Files:\n{files_list}\n\n\
+         DAG Lineage:\n{}\n\n\
+         dbt Output:\n{}",
+        ticket.objective,
+        ticket.description,
+        ticket.acceptance_criteria,
+        pipe_res.metrics.parse_passed,
+        pipe_res.metrics.compile_passed,
+        pipe_res.metrics.build_passed,
+        pipe_res.metrics.models_built,
+        pipe_res.metrics.tests_passed,
+        pipe_res.metrics.tests_failed,
+        pipe_res.metrics.policy_gate_reasons,
+        if lineage_list.is_empty() { "(none)" } else { lineage_list.as_str() },
+        truncate_utf8(&pipe_res.combined_log, 3000)
+    );
+
+    let items = vec![serde_json::json!({
+        "role": "user",
+        "content": review_prompt
+    })];
+    let mut verdict = match client.invoke(&cfg, &token, instructions, &items, &[]).await {
+        Ok(resp) => {
+            record_response_usage(&store, &ticket_id, &cfg, &resp);
+            let (reply_text, _) = extract_reply_and_tool_calls(&resp);
+            parse_review_verdict(&reply_text)
+        }
+        Err(err) => ReviewVerdict {
+            passed: pipe_res.metrics.all_checks_passed(),
+            summary: format!("Programmatic dbt review (LLM reviewer error: {err})"),
+            gap_analysis: pipe_res.error.clone().unwrap_or_default(),
+        },
+    };
+
+    // Programmatic gate: cannot pass if dbt parse/compile/build or any dbt test failed.
+    if !pipe_res.metrics.all_checks_passed() {
+        verdict.passed = false;
+        let reason = pipe_res
+            .error
+            .clone()
+            .unwrap_or_else(|| "dbt parse/compile/build or data quality tests failed.".to_string());
+        if verdict.gap_analysis.trim().is_empty() {
+            verdict.gap_analysis = reason;
+        } else {
+            verdict.gap_analysis = format!("{}\n\nProgrammatic dbt gate: {reason}", verdict.gap_analysis);
+        }
+    }
+
+    let _ = store.set_latest_review_result(
+        &ticket_id,
+        &run_id,
+        ReviewResult {
+            passed: verdict.passed,
+            summary: verdict.summary.clone(),
+            gap_analysis: verdict.gap_analysis.clone(),
+            iteration: ticket.current_iteration,
+            timestamp_ms: now_ms(),
+        },
+    );
+    let _ = store.append_trace(
+        &ticket_id,
+        Some(&run_id),
+        ticket.current_iteration,
+        TraceKind::AgentReview,
+        if verdict.passed {
+            "Data Transform Review: PASS"
+        } else {
+            "Data Transform Review: FAIL"
+        },
+        format!("{}\n{}", verdict.summary, verdict.gap_analysis),
+    );
+
+    if verdict.passed {
+        let _ = store.complete_agent_run(
+            &ticket_id,
+            &run_id,
+            RunOutcome {
+                target_column: Column::HumanReview,
+                blocked_reason: None,
+                increment_rejections: false,
+                reset_rejections: true,
+                summary_title: if pipe_res.metrics.requires_human_approval {
+                    "Passed review -> Human Review (Approval Gate)".into()
+                } else {
+                    "Passed review -> Human Review".into()
+                },
+                summary_detail: verdict.summary,
+            },
+        );
+    } else {
+        let next_rejections = ticket.review_rejections.saturating_add(1);
+        let exceeded = next_rejections >= cfg.max_review_rejections.max(1);
+        let _ = store.set_latest_gap(&ticket_id, &run_id, verdict.gap_analysis.clone());
+        let _ = store.complete_agent_run(
+            &ticket_id,
+            &run_id,
+            RunOutcome {
+                target_column: if exceeded { Column::Blocked } else { Column::ToDo },
+                blocked_reason: if exceeded {
+                    Some(format!(
+                        "Exceeded {} review rejections: {}",
+                        cfg.max_review_rejections, verdict.summary
+                    ))
+                } else {
+                    None
+                },
+                increment_rejections: true,
+                reset_rejections: false,
+                summary_title: if exceeded {
+                    "Blocked: max review rejections reached".into()
+                } else {
+                    "Rejected -> back to To-Do".into()
+                },
+                summary_detail: verdict.gap_analysis,
+            },
+        );
+    }
+}
+
+/// Runs `dbt parse` -> `dbt compile` -> `dbt build` directly (without LLM calls) after
+/// the user edits dbt config/YAML/SQL files in-app or approves a `prod` build.
+pub async fn run_data_transform_direct_rerun(
+    store: BoardStore,
+    ticket_id: String,
+    promote_to_done_on_pass: bool,
+) -> std::result::Result<crate::data_transform::DataTransformRunMetrics, String> {
+    let ticket = store
+        .get_ticket(&ticket_id)
+        .ok_or_else(|| format!("Ticket `{ticket_id}` not found."))?;
+    let dt_cfg = ticket
+        .data_transform
+        .clone()
+        .ok_or_else(|| format!("Ticket `{ticket_id}` is not a Data Transform ticket."))?;
+
+    let target = if promote_to_done_on_pass && dt_cfg.dbt_target == crate::data_transform::DbtTarget::Prod {
+        crate::data_transform::DbtTarget::Prod
+    } else if promote_to_done_on_pass {
+        dt_cfg.dbt_target
+    } else {
+        // Direct rerun after editing keeps dev safe until user explicitly approves prod.
+        crate::data_transform::DbtTarget::Dev
+    };
+
+    let ws = ticket.workspace_dir.clone();
+    let cfg_clone = dt_cfg.clone();
+    let tid_clone = ticket_id.clone();
+
+    let mut pipe_res = tokio::task::spawn_blocking(move || {
+        crate::data_transform::run_dbt_pipeline(&ws, &cfg_clone, Some(target))
+    })
+    .await
+    .map_err(|e| format!("Direct dbt rerun join error: {e}"))?;
+
+    if pipe_res.metrics.all_checks_passed() && (promote_to_done_on_pass || target == crate::data_transform::DbtTarget::Prod) {
+        let audit_summary = format!(
+            "Direct dbt build --target {} passed (models={}, tests_passed={}, tests_failed={})",
+            target.label(),
+            pipe_res.metrics.models_built,
+            pipe_res.metrics.tests_passed,
+            pipe_res.metrics.tests_failed
+        );
+        pipe_res.metrics.audit_log_ref = crate::data_transform::append_data_audit_journal(
+            &ticket.workspace_dir,
+            &tid_clone,
+            &audit_summary,
+        );
+        if target == crate::data_transform::DbtTarget::Prod {
+            pipe_res.metrics.prod_build_executed = true;
+            pipe_res.metrics.requires_human_approval = false;
+        }
+    }
+
+    let title = if promote_to_done_on_pass {
+        format!(
+            "Approved dbt build --target {}: {}",
+            target.label(),
+            if pipe_res.metrics.all_checks_passed() { "PASS" } else { "FAIL" }
+        )
+    } else {
+        format!(
+            "Manual dbt rerun (--target {}): {}",
+            target.label(),
+            if pipe_res.metrics.all_checks_passed() { "PASS" } else { "FAIL" }
+        )
+    };
+
+    store
+        .update_data_transform_metrics_manual(
+            &ticket_id,
+            pipe_res.metrics.clone(),
+            title,
+            truncate_utf8(&pipe_res.combined_log, TRACE_PREVIEW_BYTES),
+            promote_to_done_on_pass,
+        )
+        .map_err(|e| e.to_string())?;
+
+    if let Some(err) = pipe_res.error {
+        Err(err)
+    } else {
+        Ok(pipe_res.metrics)
     }
 }
 

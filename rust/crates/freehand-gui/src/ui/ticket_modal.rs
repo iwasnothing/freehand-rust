@@ -2,6 +2,12 @@ use crate::coding::{
     detect_test_command, detect_workspace_language, normalize_repo_url, resolve_clone_target,
     GitHubRepoSummary, ProgrammingLanguage, TaskType,
 };
+use crate::data_transform::{
+    detect_data_toolchain, scan_data_sources_summary, CatalogBackend, DataToolchainStatus,
+    DataTransformTicketConfig, DatasetSchemaPreview, DbtLayer, DbtMaterialization, DbtTarget,
+    DbtTaskKind, DEFAULT_CATALOG_METADATA_PATH, DEFAULT_CATALOG_NAME, DEFAULT_DATA_SOURCE,
+    DEFAULT_DBT_PROJECT_DIR, DEFAULT_OUTPUT_LAKE_DIR,
+};
 use crate::research::{
     scan_source_docs_summary, DecisionModelMode, SampleReportTemplate, DEFAULT_OUTPUT_FOLDER,
     DEFAULT_SOURCE_SUBFOLDER,
@@ -25,6 +31,9 @@ pub fn objective_placeholder_for(task_type: TaskType) -> &'static str {
     match task_type {
         TaskType::Coding => "e.g. Add rate limiter with unit tests",
         TaskType::Research => "e.g. Synthesize Q4 market trends and risks from source docs",
+        TaskType::DataTransform => {
+            "e.g. Build daily_revenue mart from raw orders & customers Parquet files"
+        }
         TaskType::General => "e.g. Summarize quarterly metrics into report.md",
     }
 }
@@ -34,6 +43,9 @@ pub fn description_placeholder_for(task_type: TaskType) -> &'static str {
         TaskType::Coding => "Detailed coding instructions, files, and constraints...",
         TaskType::Research => {
             "Content details, required sections, key questions, audience, and citations..."
+        }
+        TaskType::DataTransform => {
+            "Transformation logic, joins, aggregations, business formulas, and edge cases..."
         }
         TaskType::General => "Detailed task instructions and context...",
     }
@@ -47,6 +59,9 @@ pub fn acceptance_placeholder_for(task_type: TaskType) -> &'static str {
         TaskType::Research => {
             "- Every claim grounded in source docs with inline citations\n- All requested sections covered completely\n- Output saved to the configured report folder"
         }
+        TaskType::DataTransform => {
+            "- All dbt v2.0 configs, YAML, and SQL models generated cleanly\n- dbt parse, compile, and build --target dev pass with 0 test failures\n- Raw data source remains untouched (read-only)"
+        }
         TaskType::General => "- Output file created in workspace\n- Meets all requirements cleanly",
     }
 }
@@ -55,6 +70,7 @@ pub fn skill_search_placeholder_for(task_type: TaskType) -> &'static str {
     match task_type {
         TaskType::Coding => "Filter best-practice or workspace skills...",
         TaskType::Research => "Filter research report or workspace skills...",
+        TaskType::DataTransform => "Filter dbt/DuckDB data engineering or workspace skills...",
         TaskType::General => "Filter preset or workspace skills...",
     }
 }
@@ -107,6 +123,7 @@ pub enum SkillCategoryFilter {
     BestPractice,
     Testing,
     Research,
+    Data,
     Workspace,
     Language,
     Ui,
@@ -143,10 +160,18 @@ impl SkillCategoryFilter {
         SkillCategoryFilter::Docs,
     ];
 
+    pub const DATA_TRANSFORM_ALL: [SkillCategoryFilter; 4] = [
+        SkillCategoryFilter::All,
+        SkillCategoryFilter::Data,
+        SkillCategoryFilter::Workspace,
+        SkillCategoryFilter::Quality,
+    ];
+
     pub fn for_task_type(task_type: TaskType) -> &'static [SkillCategoryFilter] {
         match task_type {
             TaskType::Coding => &Self::CODING_ALL,
             TaskType::Research => &Self::RESEARCH_ALL,
+            TaskType::DataTransform => &Self::DATA_TRANSFORM_ALL,
             TaskType::General => &Self::GENERAL_ALL,
         }
     }
@@ -157,6 +182,7 @@ impl SkillCategoryFilter {
             SkillCategoryFilter::BestPractice => "Best Practice",
             SkillCategoryFilter::Testing => "Testing",
             SkillCategoryFilter::Research => "Research",
+            SkillCategoryFilter::Data => "Data",
             SkillCategoryFilter::Workspace => "Workspace",
             SkillCategoryFilter::Language => "Language",
             SkillCategoryFilter::Ui => "UI",
@@ -174,6 +200,7 @@ impl SkillCategoryFilter {
             }
             SkillCategoryFilter::Testing => skill.category.eq_ignore_ascii_case("Testing"),
             SkillCategoryFilter::Research => skill.category.eq_ignore_ascii_case("Research"),
+            SkillCategoryFilter::Data => skill.category.eq_ignore_ascii_case("Data"),
             SkillCategoryFilter::Workspace => {
                 matches!(skill.source, SkillSource::Workspace { .. })
             }
@@ -217,6 +244,36 @@ pub struct CreateTicketModalState {
     pub match_sample_format: bool,
     pub sample_template_preview_open: bool,
     pub template_error: Option<String>,
+    // Data Transformation (dbt v2.0 + DuckDB) ticket fields
+    pub dt_toolchain: DataToolchainStatus,
+    pub dt_installing_tools: bool,
+    pub dt_install_notice: Option<String>,
+    pub dt_install_error: Option<String>,
+    pub dt_auto_install_tools: bool,
+    pub dt_data_source: Entity<TextInput>,
+    pub dt_data_url: Entity<TextInput>,
+    pub dt_importing_url: bool,
+    pub dt_url_notice: Option<String>,
+    pub dt_url_error: Option<String>,
+    pub dt_inspecting_schema: bool,
+    pub dt_cached_schemas: Vec<DatasetSchemaPreview>,
+    pub dt_schema_preview_open: bool,
+    pub dt_schema_error: Option<String>,
+    pub dt_project_name: Entity<TextInput>,
+    pub dt_profile_name: Entity<TextInput>,
+    pub dt_dbt_project_dir: Entity<TextInput>,
+    pub dt_catalog_backend: CatalogBackend,
+    pub dt_catalog_name: Entity<TextInput>,
+    pub dt_output_lake_dir: Entity<TextInput>,
+    pub dt_catalog_metadata_or_uri: Entity<TextInput>,
+    pub dt_task_kind: DbtTaskKind,
+    pub dt_target_models: Entity<TextInput>,
+    pub dt_layer: DbtLayer,
+    pub dt_materialization: DbtMaterialization,
+    pub dt_primary_keys: Entity<TextInput>,
+    pub dt_target: DbtTarget,
+    pub dt_required_tests: Vec<String>,
+    pub dt_extra_constraints: Entity<TextInput>,
     // Base ticket fields
     pub objective: Entity<TextInput>,
     pub description: Entity<TextInput>,
@@ -278,6 +335,84 @@ impl CreateTicketModalState {
         let output_filename = cx.new(|cx| {
             TextInput::new(cx, "Optional (auto-named from objective, e.g. q4-report.md)", false, 1)
         });
+
+        let ws_str = default_workspace.to_string_lossy().to_string();
+        let derived_proj = DataTransformTicketConfig::derive_project_name(&ws_str);
+        let derived_profile = format!("{derived_proj}_duckdb");
+        let dt_toolchain = detect_data_toolchain();
+        let dt_data_source = cx.new(|cx| {
+            let mut input = TextInput::new(
+                cx,
+                "Folder (data/raw), file path(s), or https:///s3:// URI",
+                false,
+                1,
+            );
+            input.set_text(DEFAULT_DATA_SOURCE.to_string(), cx);
+            input
+        });
+        let dt_data_url = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "https://example.com/orders.parquet or .csv / .jsonl URL to fetch",
+                false,
+                1,
+            )
+        });
+        let dt_project_name = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "analytics_lake", false, 1);
+            input.set_text(derived_proj.clone(), cx);
+            input
+        });
+        let dt_profile_name = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "analytics_lake_duckdb", false, 1);
+            input.set_text(derived_profile.clone(), cx);
+            input
+        });
+        let dt_dbt_project_dir = cx.new(|cx| {
+            let mut input = TextInput::new(cx, DEFAULT_DBT_PROJECT_DIR, false, 1);
+            input.set_text(DEFAULT_DBT_PROJECT_DIR.to_string(), cx);
+            input
+        });
+        let dt_catalog_name = cx.new(|cx| {
+            let mut input = TextInput::new(cx, DEFAULT_CATALOG_NAME, false, 1);
+            input.set_text(DEFAULT_CATALOG_NAME.to_string(), cx);
+            input
+        });
+        let dt_output_lake_dir = cx.new(|cx| {
+            let mut input = TextInput::new(cx, DEFAULT_OUTPUT_LAKE_DIR, false, 1);
+            input.set_text(DEFAULT_OUTPUT_LAKE_DIR.to_string(), cx);
+            input
+        });
+        let dt_catalog_metadata_or_uri = cx.new(|cx| {
+            let mut input = TextInput::new(cx, DEFAULT_CATALOG_METADATA_PATH, false, 1);
+            input.set_text(DEFAULT_CATALOG_METADATA_PATH.to_string(), cx);
+            input
+        });
+        let dt_target_models = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "Optional comma-separated (e.g. stg_orders, daily_revenue)",
+                false,
+                1,
+            )
+        });
+        let dt_primary_keys = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "Optional grain/PK columns (e.g. order_id, order_date)",
+                false,
+                1,
+            )
+        });
+        let dt_extra_constraints = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "Optional rules (e.g. status in ('paid','refunded'); amount >= 0)",
+                false,
+                1,
+            )
+        });
+
         let objective =
             cx.new(|cx| TextInput::new(cx, objective_placeholder_for(initial_type), false, 1));
         let description = cx.new(|cx| {
@@ -288,7 +423,6 @@ impl CreateTicketModalState {
             TextInput::new(cx, acceptance_placeholder_for(initial_type), true, 5)
                 .with_fixed_lines(5)
         });
-        let ws_str = default_workspace.to_string_lossy().to_string();
         let workspace = cx.new(|cx| {
             let mut input = TextInput::new(cx, "/path/to/workspace", false, 1);
             input.set_text(ws_str, cx);
@@ -342,6 +476,35 @@ impl CreateTicketModalState {
             match_sample_format: false,
             sample_template_preview_open: false,
             template_error: None,
+            dt_toolchain,
+            dt_installing_tools: false,
+            dt_install_notice: None,
+            dt_install_error: None,
+            dt_auto_install_tools: true,
+            dt_data_source,
+            dt_data_url,
+            dt_importing_url: false,
+            dt_url_notice: None,
+            dt_url_error: None,
+            dt_inspecting_schema: false,
+            dt_cached_schemas: Vec::new(),
+            dt_schema_preview_open: false,
+            dt_schema_error: None,
+            dt_project_name,
+            dt_profile_name,
+            dt_dbt_project_dir,
+            dt_catalog_backend: CatalogBackend::DuckLake,
+            dt_catalog_name,
+            dt_output_lake_dir,
+            dt_catalog_metadata_or_uri,
+            dt_task_kind: DbtTaskKind::NewModel,
+            dt_target_models,
+            dt_layer: DbtLayer::StagingAndMarts,
+            dt_materialization: DbtMaterialization::Table,
+            dt_primary_keys,
+            dt_target: DbtTarget::Dev,
+            dt_required_tests: vec!["unique".to_string(), "not_null".to_string()],
+            dt_extra_constraints,
             objective,
             description,
             acceptance_criteria,
@@ -378,6 +541,7 @@ pub fn render_create_ticket_modal(
 ) -> impl IntoElement {
     let is_coding = modal.task_type == TaskType::Coding;
     let is_research = modal.task_type == TaskType::Research;
+    let is_data_transform = modal.task_type == TaskType::DataTransform;
     let error = modal.error.clone();
     let generating = modal.generating;
     let objective = modal.objective.clone();
@@ -401,6 +565,8 @@ pub fn render_create_ticket_modal(
     let source_sub_text = modal.source_docs_subfolder.read(cx).text();
     let output_sub_text = modal.output_folder.read(cx).text();
     let output_file_text = modal.output_filename.read(cx).text();
+    let dt_source_text = modal.dt_data_source.read(cx).text();
+    let dt_proj_dir_text = modal.dt_dbt_project_dir.read(cx).text();
     let effective_lang = modal.effective_language();
     let detected_test_cmd = detect_test_command(&ws_path, effective_lang);
 
@@ -460,15 +626,36 @@ pub fn render_create_ticket_modal(
         None
     };
 
+    let dt_sources_summary = if is_data_transform && workspace_validation.is_ok() {
+        Some(scan_data_sources_summary(&ws_path, &dt_source_text))
+    } else {
+        None
+    };
+    let dt_source_err: Option<String> = if is_data_transform && dt_source_text.trim().is_empty() {
+        Some("Data source folder, file path, or remote URI is required.".into())
+    } else {
+        None
+    };
+    let dt_project_err: Option<String> = if is_data_transform && dt_proj_dir_text.trim().is_empty() {
+        Some("dbt project folder is required.".into())
+    } else {
+        None
+    };
+
     let can_submit = !modal.cloning
+        && !modal.dt_installing_tools
         && repo_url_err.is_none()
         && research_source_err.is_none()
         && research_output_err.is_none()
+        && dt_source_err.is_none()
+        && dt_project_err.is_none()
         && !obj_text.trim().is_empty()
         && !ac_text.trim().is_empty()
         && workspace_validation.is_ok();
     let submit_block_hint: Option<&'static str> = if modal.cloning {
         Some("Waiting for repository clone…")
+    } else if modal.dt_installing_tools {
+        Some("Installing dbt v2.0 & DuckDB…")
     } else if repo_url_err.is_some() {
         Some("Fix GitHub repository URL to create ticket")
     } else if workspace_err.is_some() {
@@ -477,9 +664,15 @@ pub fn render_create_ticket_modal(
         Some("Select a source docs subfolder containing at least 1 supported document")
     } else if research_output_err.is_some() {
         Some("Specify an output report folder to create ticket")
+    } else if dt_source_err.is_some() {
+        Some("Specify a data source folder, file path, or URI to create ticket")
+    } else if dt_project_err.is_some() {
+        Some("Specify a dbt project folder to create ticket")
     } else if obj_text.trim().is_empty() {
         Some(if is_research {
             "Enter a Research Objective / Goal to create ticket"
+        } else if is_data_transform {
+            "Enter a Transformation Objective to create ticket"
         } else {
             "Enter an Objective to create ticket"
         })
@@ -505,10 +698,10 @@ pub fn render_create_ticket_modal(
         .cloned();
     let ws_skill_count = modal.available_workspace_skills.len();
 
-    // Build combined catalog: for Coding/Research tickets, task presets lead the library
+    // Build combined catalog: for Coding/Research/DataTransform tickets, task presets lead the library
     let mut catalog: Vec<InstalledSkill> = Vec::new();
     let presets = preset_skills_for_task(modal.task_type, effective_lang);
-    if is_coding || is_research {
+    if is_coding || is_research || is_data_transform {
         catalog.extend(presets);
         catalog.extend(modal.available_workspace_skills.iter().cloned());
     } else {
@@ -542,6 +735,8 @@ pub fn render_create_ticket_modal(
         }
     } else if is_research {
         "Research Report Skills".to_string()
+    } else if is_data_transform {
+        "dbt v2.0 & Data Engineering Skills".to_string()
     } else {
         "Agent Skills (Optional)".to_string()
     };
@@ -551,6 +746,8 @@ pub fn render_create_ticket_modal(
             "▾ Best-Practice Library"
         } else if is_research {
             "▾ Research Skill Library"
+        } else if is_data_transform {
+            "▾ Data Engineering Library"
         } else {
             "▾ Preset Library"
         }
@@ -558,6 +755,8 @@ pub fn render_create_ticket_modal(
         "+ Best-Practice Library"
     } else if is_research {
         "+ Research Skill Library"
+    } else if is_data_transform {
+        "+ Data Engineering Library"
     } else {
         "+ Preset Library"
     };
@@ -566,6 +765,8 @@ pub fn render_create_ticket_modal(
         "Create Coding Ticket -> To-Do"
     } else if is_research {
         "Create Research Ticket -> To-Do"
+    } else if is_data_transform {
+        "Create Data Transform Ticket -> To-Do"
     } else {
         "Create Ticket -> To-Do"
     };
@@ -638,6 +839,8 @@ pub fn render_create_ticket_modal(
                                             rgba(0x10b98122)
                                         } else if is_research {
                                             rgba(0xa855f722)
+                                        } else if is_data_transform {
+                                            rgba(0xf59e0b22)
                                         } else {
                                             rgba(0x38bdf822)
                                         })
@@ -649,6 +852,8 @@ pub fn render_create_ticket_modal(
                                             rgb(0x6ee7b7)
                                         } else if is_research {
                                             rgb(0xd8b4fe)
+                                        } else if is_data_transform {
+                                            rgb(0xfcd34d)
                                         } else {
                                             rgb(0x7dd3fc)
                                         })
@@ -703,7 +908,7 @@ pub fn render_create_ticket_modal(
                                 .flex()
                                 .flex_col()
                                 .gap_3p5()
-                                // Step 1: Task Type Selector (Coding | Research | General)
+                                // Step 1: Task Type Selector (2x2 Grid: Coding | Research / Data Transform | General)
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -732,93 +937,101 @@ pub fn render_create_ticket_modal(
                                         .child(
                                             div()
                                                 .flex()
-                                                .flex_row()
-                                                .gap_2p5()
-                                                .children(TaskType::ALL.into_iter().enumerate().map(
-                                                    |(ix, tt)| {
-                                                        let active = modal.task_type == tt;
-                                                        let accent = rgb(tt.accent_hex());
-                                                        div()
-                                                            .id(("task-type-card", ix))
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .p_2p5()
-                                                            .rounded_lg()
-                                                            .bg(if active {
-                                                                match tt {
-                                                                    TaskType::Coding => {
-                                                                        rgba(0x10b9811a)
-                                                                    }
-                                                                    TaskType::Research => {
-                                                                        rgba(0xa855f71a)
-                                                                    }
-                                                                    TaskType::General => {
-                                                                        rgba(0x38bdf81a)
-                                                                    }
-                                                                }
-                                                            } else {
-                                                                rgb(0x0f172a)
-                                                            })
-                                                    .border_1()
-                                                    .border_color(if active {
-                                                        accent
-                                                    } else {
-                                                        rgb(0x334155)
-                                                    })
-                                                    .hover(|s| s.border_color(accent))
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |app, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            app.set_create_task_type(tt, cx);
-                                                        }),
-                                                    )
-                                                    .child(
+                                                .flex_col()
+                                                .gap_2()
+                                                .children(
+                                                    [
+                                                        [TaskType::Coding, TaskType::Research],
+                                                        [TaskType::DataTransform, TaskType::General],
+                                                    ]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(row_ix, pair)| {
                                                         div()
                                                             .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .child(
-                                                                div()
-                                                                    .text_sm()
-                                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                                    .text_color(rgb(0xf8fafc))
-                                                                    .child(format!(
-                                                                        "{} {}",
-                                                                        tt.icon(),
-                                                                        tt.label()
-                                                                    )),
-                                                            )
-                                                            .when(active, |d| {
-                                                                d.child(
+                                                            .flex_row()
+                                                            .gap_2p5()
+                                                            .children(pair.into_iter().enumerate().map(
+                                                                |(col_ix, tt)| {
+                                                                    let ix = row_ix * 2 + col_ix;
+                                                                    let active = modal.task_type == tt;
+                                                                    let accent = rgb(tt.accent_hex());
                                                                     div()
-                                                                        .px_1p5()
-                                                                        .py_0p5()
-                                                                        .rounded_sm()
-                                                                        .bg(accent)
-                                                                        .text_xs()
-                                                                        .font_weight(
-                                                                            FontWeight::BOLD,
+                                                                        .id(("task-type-card", ix))
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .p_2p5()
+                                                                        .rounded_lg()
+                                                                        .bg(if active {
+                                                                            match tt {
+                                                                                TaskType::Coding => rgba(0x10b9811a),
+                                                                                TaskType::Research => rgba(0xa855f71a),
+                                                                                TaskType::DataTransform => rgba(0xf59e0b1a),
+                                                                                TaskType::General => rgba(0x38bdf81a),
+                                                                            }
+                                                                        } else {
+                                                                            rgb(0x0f172a)
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(if active {
+                                                                            accent
+                                                                        } else {
+                                                                            rgb(0x334155)
+                                                                        })
+                                                                        .hover(|s| s.border_color(accent))
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap_1()
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(move |app, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                app.set_create_task_type(tt, cx);
+                                                                            }),
                                                                         )
-                                                                        .text_color(rgb(0x020617))
-                                                                        .child("Selected"),
-                                                                )
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(rgb(0x94a3b8))
-                                                            .child(tt.subtitle()),
-                                                    )
-                                            },
-                                        )),
-                                ),
-                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_between()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_sm()
+                                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                                        .text_color(rgb(0xf8fafc))
+                                                                                        .child(format!(
+                                                                                            "{} {}",
+                                                                                            tt.icon(),
+                                                                                            tt.label()
+                                                                                        )),
+                                                                                )
+                                                                                .when(active, |d| {
+                                                                                    d.child(
+                                                                                        div()
+                                                                                            .px_1p5()
+                                                                                            .py_0p5()
+                                                                                            .rounded_sm()
+                                                                                            .bg(accent)
+                                                                                            .text_xs()
+                                                                                            .font_weight(FontWeight::BOLD)
+                                                                                            .text_color(rgb(0x020617))
+                                                                                            .child("Selected"),
+                                                                                    )
+                                                                                }),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(rgb(0x94a3b8))
+                                                                                .child(tt.subtitle()),
+                                                                        )
+                                                                },
+                                                            ))
+                                                    }),
+                                                ),
+                                        ),
+                                )
                         // Step 2 (Coding only): GitHub Repo Clone + Language + Test Evaluation Setup
                         .when(is_coding, |body| {
                             body.child(render_coding_setup_card(
@@ -854,10 +1067,22 @@ pub fn render_create_ticket_modal(
                                 cx,
                             ))
                         })
+                        // Step 2 (Data Transform only): dbt v2.0 + DuckDB + Data Sources + Catalog + Tests
+                        .when(is_data_transform, |body| {
+                            body.child(render_data_transform_setup_card(
+                                modal,
+                                dt_sources_summary,
+                                dt_source_err,
+                                dt_project_err,
+                                cx,
+                            ))
+                        })
                         // Base Form Fields: Objective, AI Draft, Description, Acceptance Criteria, Workspace
                         .child(div().flex_shrink_0().child(field_block(
                             if is_research {
                                 "Research Objective / Goal *"
+                            } else if is_data_transform {
+                                "Transformation Objective *"
                             } else {
                                 "Objective *"
                             },
@@ -878,6 +1103,8 @@ pub fn render_create_ticket_modal(
                                             "Use AI to draft Coding Description & Test-Verified Acceptance Criteria"
                                         } else if is_research {
                                             "Use AI to draft Content Details & Grounded Research Acceptance Criteria"
+                                        } else if is_data_transform {
+                                            "Use AI to draft Transformation Logic & dbt-Verified Acceptance Criteria"
                                         } else {
                                             "Use AI to draft Task Description & Acceptance Criteria (uses installed skills too)"
                                         }),
@@ -937,6 +1164,8 @@ pub fn render_create_ticket_modal(
                         .child(div().flex_shrink_0().child(field_block(
                             if is_research {
                                 "Content Details & Required Sections"
+                            } else if is_data_transform {
+                                "Transformation Logic & Business Rules"
                             } else {
                                 "Task Description"
                             },
@@ -2958,6 +3187,686 @@ pub fn skill_source_colors(source: &SkillSource) -> (gpui::Rgba, gpui::Rgba, gpu
             (rgba(0x10b98122), rgb(0x059669), rgb(0x6ee7b7))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_data_transform_setup_card(
+    modal: &CreateTicketModalState,
+    sources_summary: Option<crate::data_transform::DataSourcesSummary>,
+    source_err: Option<String>,
+    project_err: Option<String>,
+    cx: &mut Context<KanbanApp>,
+) -> impl IntoElement {
+    let dbt_ok = modal.dt_toolchain.dbt_path.is_some();
+    let duckdb_ok = modal.dt_toolchain.duckdb_path.is_some();
+    let installing = modal.dt_installing_tools;
+    let inspecting = modal.dt_inspecting_schema;
+    let importing_url = modal.dt_importing_url;
+    let policy_gated = modal.dt_target == DbtTarget::Prod
+        || modal.dt_task_kind == DbtTaskKind::SchemaMigration;
+
+    let sources_badge = sources_summary.as_ref().map(|s| {
+        if s.total_supported() == 0 {
+            "No Parquet/CSV/JSON detected yet".to_string()
+        } else {
+            let mut parts = Vec::new();
+            if s.parquet_count > 0 {
+                parts.push(format!("{} parquet", s.parquet_count));
+            }
+            if s.csv_count > 0 {
+                parts.push(format!("{} csv", s.csv_count));
+            }
+            if s.json_count > 0 {
+                parts.push(format!("{} json", s.json_count));
+            }
+            if !s.remote_uris.is_empty() {
+                parts.push(format!("{} remote URI", s.remote_uris.len()));
+            }
+            format!("Found {}", parts.join(", "))
+        }
+    });
+
+    div()
+        .flex_shrink_0()
+        .p_3p5()
+        .rounded_lg()
+        .bg(rgba(0xf59e0b10))
+        .border_1()
+        .border_color(rgba(0xf59e0b55))
+        .flex()
+        .flex_col()
+        .gap_3()
+        // Header + Toolchain Status + Auto-install button
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xfcd34d))
+                                .child("🔄 Data Transformation Setup (dbt v2.0 + DuckDB)"),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(if dbt_ok { rgba(0x10b98122) } else { rgba(0xf59e0b22) })
+                                .text_xs()
+                                .text_color(if dbt_ok { rgb(0x6ee7b7) } else { rgb(0xfcd34d) })
+                                .child(if dbt_ok { "✓ dbt" } else { "⚠ dbt missing" }),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(if duckdb_ok { rgba(0x10b98122) } else { rgba(0xf59e0b22) })
+                                .text_xs()
+                                .text_color(if duckdb_ok { rgb(0x6ee7b7) } else { rgb(0xfcd34d) })
+                                .child(if duckdb_ok { "✓ duckdb" } else { "⚠ duckdb missing" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("dt-auto-install-toggle")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(0x0f172a))
+                                .border_1()
+                                .border_color(rgb(0x334155))
+                                .text_xs()
+                                .text_color(rgb(0xcbd5e1))
+                                .cursor_pointer()
+                                .child(if modal.dt_auto_install_tools {
+                                    "☑ Auto-install"
+                                } else {
+                                    "☐ Auto-install"
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.toggle_dbt_auto_install(cx);
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("dt-install-tools-btn")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if installing { rgb(0x475569) } else { rgb(0xd97706) })
+                                .hover(|s| if installing { s } else { s.bg(rgb(0xf59e0b)) })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x020617))
+                                .cursor_pointer()
+                                .child(if installing {
+                                    "Installing…"
+                                } else {
+                                    "⬇ Install dbt v2 & DuckDB"
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.install_data_toolchain_from_modal(cx);
+                                    }),
+                                ),
+                        ),
+                ),
+        )
+        .when_some(modal.dt_install_notice.clone(), |d, note| {
+            d.child(div().text_xs().text_color(rgb(0x6ee7b7)).child(note))
+        })
+        .when_some(modal.dt_install_error.clone(), |d, err| {
+            d.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err))
+        })
+        // Section B: Data Sources (read-only) + Browse Folder/File + Fetch URL + Inspect Schema
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xe2e8f0))
+                                .child("Data Source Folder / File(s) / URI (Read-Only) *"),
+                        )
+                        .when_some(sources_badge, |row, badge| {
+                            row.child(div().text_xs().text_color(rgb(0x94a3b8)).child(badge))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().flex_1().min_w_0().child(modal.dt_data_source.clone()))
+                        .child(
+                            div()
+                                .id("dt-browse-folder-btn")
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(0x334155))
+                                .hover(|s| s.bg(rgb(0x475569)))
+                                .text_xs()
+                                .text_color(rgb(0xf8fafc))
+                                .cursor_pointer()
+                                .child("Folder…")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("Select Raw Data Folder".into()),
+                                        });
+                                        cx.spawn(async move |this, cx| {
+                                            if let Ok(Ok(Some(paths))) = rx.await {
+                                                if let Some(dir) = paths.into_iter().next() {
+                                                    let _ = this.update(cx, |app, cx| {
+                                                        app.set_data_source_path(dir, cx);
+                                                    });
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("dt-browse-file-btn")
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(0x334155))
+                                .hover(|s| s.bg(rgb(0x475569)))
+                                .text_xs()
+                                .text_color(rgb(0xf8fafc))
+                                .cursor_pointer()
+                                .child("File…")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: true,
+                                            directories: false,
+                                            multiple: false,
+                                            prompt: Some("Select Data File (Parquet/CSV/JSON)".into()),
+                                        });
+                                        cx.spawn(async move |this, cx| {
+                                            if let Ok(Ok(Some(paths))) = rx.await {
+                                                if let Some(file) = paths.into_iter().next() {
+                                                    let _ = this.update(cx, |app, cx| {
+                                                        app.set_data_source_path(file, cx);
+                                                    });
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("dt-inspect-schema-btn")
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(if inspecting { rgb(0x475569) } else { rgb(0x0369a1) })
+                                .hover(|s| if inspecting { s } else { s.bg(rgb(0x0284c7)) })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xf8fafc))
+                                .cursor_pointer()
+                                .child(if inspecting { "Inspecting…" } else { "🔍 Inspect Schema" })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.inspect_data_source_schema(cx);
+                                    }),
+                                ),
+                        ),
+                )
+                .when_some(source_err, |d, err| {
+                    d.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err))
+                })
+                // Inline Fetch URL downloader
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().flex_1().min_w_0().child(modal.dt_data_url.clone()))
+                        .child(
+                            div()
+                                .id("dt-fetch-url-btn")
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(if importing_url { rgb(0x475569) } else { rgb(0x334155) })
+                                .hover(|s| if importing_url { s } else { s.bg(rgb(0x475569)) })
+                                .text_xs()
+                                .text_color(rgb(0xf8fafc))
+                                .cursor_pointer()
+                                .child(if importing_url { "Fetching…" } else { "🌐 Fetch URL" })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.import_data_source_url(cx);
+                                    }),
+                                ),
+                        ),
+                )
+                .when_some(modal.dt_url_notice.clone(), |d, note| {
+                    d.child(div().text_xs().text_color(rgb(0x6ee7b7)).child(note))
+                })
+                .when_some(modal.dt_url_error.clone(), |d, err| {
+                    d.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err))
+                })
+                .when_some(modal.dt_schema_error.clone(), |d, err| {
+                    d.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err))
+                })
+                .when(!modal.dt_cached_schemas.is_empty(), |d| {
+                    let count = modal.dt_cached_schemas.len();
+                    let open = modal.dt_schema_preview_open;
+                    d.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(0x0f172a))
+                            .border_1()
+                            .border_color(rgb(0x334155))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("dt-toggle-schema-preview")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            cx.stop_propagation();
+                                            app.toggle_schema_preview(cx);
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x7dd3fc))
+                                            .child(format!(
+                                                "{} Inspected {} dataset schema(s) via DuckDB",
+                                                if open { "▾" } else { "▸" },
+                                                count
+                                            )),
+                                    ),
+                            )
+                            .when(open, |box_d| {
+                                box_d.children(modal.dt_cached_schemas.iter().map(|ds| {
+                                    let cols = ds
+                                        .columns
+                                        .iter()
+                                        .map(|c| format!("{}: {}", c.name, c.data_type))
+                                        .collect::<Vec<_>>()
+                                        .join(" · ");
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child(format!("• {} ({}): {}", ds.dataset_name, ds.format, cols))
+                                }))
+                            }),
+                    )
+                }),
+        )
+        // Section C: dbt v2.0 Project & Catalog
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(field_block("dbt Project Name", modal.dt_project_name.clone())))
+                .child(div().flex_1().min_w_0().child(field_block("Profile Name", modal.dt_profile_name.clone())))
+                .child(div().flex_1().min_w_0().child(field_block("dbt Project Folder *", modal.dt_dbt_project_dir.clone()))),
+        )
+        .when_some(project_err, |d, err| {
+            d.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xcbd5e1))
+                        .child("Catalog Backend"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(CatalogBackend::ALL.into_iter().enumerate().map(|(ix, backend)| {
+                            let active = modal.dt_catalog_backend == backend;
+                            div()
+                                .id(("dt-catalog-pill", ix))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if active { rgba(0xf59e0b22) } else { rgb(0x0f172a) })
+                                .border_1()
+                                .border_color(if active { rgb(0xf59e0b) } else { rgb(0x334155) })
+                                .text_xs()
+                                .text_color(if active { rgb(0xfcd34d) } else { rgb(0x94a3b8) })
+                                .cursor_pointer()
+                                .child(backend.label())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.set_dbt_catalog_backend(backend, cx);
+                                    }),
+                                )
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(field_block("Catalog Name", modal.dt_catalog_name.clone())))
+                .child(div().flex_1().min_w_0().child(field_block("Output Lake Path", modal.dt_output_lake_dir.clone())))
+                .child(div().flex_1().min_w_0().child(field_block("Catalog Metadata / REST URI", modal.dt_catalog_metadata_or_uri.clone()))),
+        )
+        // Section D: Modeling, Quality Tests & Target Policy Gate
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xcbd5e1)).child("Task Kind"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(DbtTaskKind::ALL.into_iter().enumerate().map(|(ix, kind)| {
+                                    let active = modal.dt_task_kind == kind;
+                                    div()
+                                        .id(("dt-task-kind-pill", ix))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(if active { rgba(0xf59e0b22) } else { rgb(0x0f172a) })
+                                        .border_1()
+                                        .border_color(if active { rgb(0xf59e0b) } else { rgb(0x334155) })
+                                        .text_xs()
+                                        .text_color(if active { rgb(0xfcd34d) } else { rgb(0x94a3b8) })
+                                        .cursor_pointer()
+                                        .child(kind.label())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                cx.stop_propagation();
+                                                app.set_dbt_task_kind(kind, cx);
+                                            }),
+                                        )
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xcbd5e1)).child("Target Env"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .children(DbtTarget::ALL.into_iter().enumerate().map(|(ix, tgt)| {
+                                    let active = modal.dt_target == tgt;
+                                    div()
+                                        .id(("dt-target-pill", ix))
+                                        .px_2p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(if active {
+                                            if tgt == DbtTarget::Prod { rgba(0xf59e0b33) } else { rgba(0x10b98122) }
+                                        } else {
+                                            rgb(0x0f172a)
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            if tgt == DbtTarget::Prod { rgb(0xf59e0b) } else { rgb(0x10b981) }
+                                        } else {
+                                            rgb(0x334155)
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if active {
+                                            if tgt == DbtTarget::Prod { rgb(0xfcd34d) } else { rgb(0x6ee7b7) }
+                                        } else {
+                                            rgb(0x94a3b8)
+                                        })
+                                        .cursor_pointer()
+                                        .child(tgt.label())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                cx.stop_propagation();
+                                                app.set_dbt_target(tgt, cx);
+                                            }),
+                                        )
+                                })),
+                        ),
+                ),
+        )
+        .when(policy_gated, |d| {
+            d.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(rgba(0xf59e0b22))
+                    .border_1()
+                    .border_color(rgba(0xf59e0b88))
+                    .text_xs()
+                    .text_color(rgb(0xfde68a))
+                    .child("🛡 Policy Gate active: Agent validates on `--target dev` and pauses in Human Review for explicit `Approve & Build (prod)` confirmation."),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xcbd5e1)).child("Layer"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(DbtLayer::ALL.into_iter().enumerate().map(|(ix, layer)| {
+                                    let active = modal.dt_layer == layer;
+                                    div()
+                                        .id(("dt-layer-pill", ix))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(if active { rgba(0x38bdf822) } else { rgb(0x0f172a) })
+                                        .border_1()
+                                        .border_color(if active { rgb(0x38bdf8) } else { rgb(0x334155) })
+                                        .text_xs()
+                                        .text_color(if active { rgb(0x7dd3fc) } else { rgb(0x94a3b8) })
+                                        .cursor_pointer()
+                                        .child(layer.label())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                cx.stop_propagation();
+                                                app.set_dbt_layer(layer, cx);
+                                            }),
+                                        )
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(0xcbd5e1)).child("Materialization"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(DbtMaterialization::ALL.into_iter().enumerate().map(|(ix, mat)| {
+                                    let active = modal.dt_materialization == mat;
+                                    div()
+                                        .id(("dt-mat-pill", ix))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(if active { rgba(0x38bdf822) } else { rgb(0x0f172a) })
+                                        .border_1()
+                                        .border_color(if active { rgb(0x38bdf8) } else { rgb(0x334155) })
+                                        .text_xs()
+                                        .text_color(if active { rgb(0x7dd3fc) } else { rgb(0x94a3b8) })
+                                        .cursor_pointer()
+                                        .child(mat.label())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                cx.stop_propagation();
+                                                app.set_dbt_materialization(mat, cx);
+                                            }),
+                                        )
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(field_block("Target Models (Optional)", modal.dt_target_models.clone())))
+                .child(div().flex_1().min_w_0().child(field_block("Primary / Grain Keys (Optional)", modal.dt_primary_keys.clone()))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xcbd5e1))
+                        .child("Required Data Quality Tests"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(
+                            ["unique", "not_null", "accepted_values", "relationships"]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(ix, test_name)| {
+                                    let checked = modal.dt_required_tests.iter().any(|t| t == test_name);
+                                    let test_owned = test_name.to_string();
+                                    div()
+                                        .id(("dt-req-test", ix))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(if checked { rgba(0x10b98122) } else { rgb(0x0f172a) })
+                                        .border_1()
+                                        .border_color(if checked { rgb(0x10b981) } else { rgb(0x334155) })
+                                        .text_xs()
+                                        .text_color(if checked { rgb(0x6ee7b7) } else { rgb(0x94a3b8) })
+                                        .cursor_pointer()
+                                        .child(format!("{} {test_name}", if checked { "☑" } else { "☐" }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, _, _, cx| {
+                                                cx.stop_propagation();
+                                                app.toggle_dbt_required_test(test_owned.clone(), cx);
+                                            }),
+                                        )
+                                }),
+                        ),
+                ),
+        )
+        .child(field_block(
+            "Extra Constraints / Custom Rules (Optional)",
+            modal.dt_extra_constraints.clone(),
+        ))
 }
 
 fn field_block(label: &'static str, input: Entity<TextInput>) -> impl IntoElement {

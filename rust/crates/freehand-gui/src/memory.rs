@@ -1806,6 +1806,8 @@ mod tests {
             research: None,
             latest_research_quality: None,
             latest_research_metrics: None,
+            data_transform: None,
+            latest_data_transform_metrics: None,
             skills: Vec::new(),
             trace: Vec::new(),
             comments: Vec::new(),

@@ -3,6 +3,11 @@ use crate::coding::{
     clone_repository_to_local, detect_workspace_language, list_github_repos, normalize_repo_url,
     CodingTicketConfig, GitHubRepoSummary, ProgrammingLanguage, TaskType,
 };
+use crate::data_transform::{
+    ensure_data_toolchain, import_data_source_url, inspect_data_source_schemas, parse_csv_tokens,
+    save_workspace_file_safe, CatalogBackend, DataTransformTicketConfig, DbtLayer,
+    DbtMaterialization, DbtTarget, DbtTaskKind,
+};
 use crate::memory::{ExplorerScopeFilter, ExplorerTypeFilter};
 use crate::model::{now_ms, BoardSnapshot, BoardStore, Column, NewTicketInput, Ticket};
 use crate::research::{
@@ -11,8 +16,9 @@ use crate::research::{
 };
 use crate::scrum_master::ScrumMasterHandle;
 use crate::skills::{
-    default_coding_skill_for_language, default_research_skill, discover_workspace_skills,
-    is_language_best_practice_preset, is_research_preset, load_skills_from_path, InstalledSkill,
+    default_coding_skill_for_language, default_data_transform_skill, default_research_skill,
+    discover_workspace_skills, is_data_transform_preset, is_language_best_practice_preset,
+    is_research_preset, load_skills_from_path, InstalledSkill,
 };
 use crate::ui::config_modal::{render_config_modal, ConfigModalState};
 use crate::ui::detail_panel::{
@@ -298,12 +304,16 @@ impl KanbanApp {
                     modal.gh_picker_open = false;
                     modal.clone_error = None;
                     modal.skills.retain(|s| {
-                        !is_language_best_practice_preset(&s.id) && !is_research_preset(&s.id)
+                        !is_language_best_practice_preset(&s.id)
+                            && !is_research_preset(&s.id)
+                            && !is_data_transform_preset(&s.id)
                     });
                     modal.skill_notice = None;
                 }
                 TaskType::Coding => {
-                    modal.skills.retain(|s| !is_research_preset(&s.id));
+                    modal.skills.retain(|s| {
+                        !is_research_preset(&s.id) && !is_data_transform_preset(&s.id)
+                    });
                     let ws_raw = modal.workspace.read(cx).text();
                     let ws_path = PathBuf::from(ws_raw.trim());
                     if ws_path.is_dir() {
@@ -314,9 +324,10 @@ impl KanbanApp {
                 TaskType::Research => {
                     modal.gh_picker_open = false;
                     modal.clone_error = None;
-                    modal
-                        .skills
-                        .retain(|s| !is_language_best_practice_preset(&s.id));
+                    modal.skills.retain(|s| {
+                        !is_language_best_practice_preset(&s.id)
+                            && !is_data_transform_preset(&s.id)
+                    });
                     let research_skill = default_research_skill();
                     if !modal.skills.iter().any(|s| s.id == research_skill.id) {
                         modal.skill_notice = Some(format!(
@@ -331,6 +342,224 @@ impl KanbanApp {
                         ));
                     }
                 }
+                TaskType::DataTransform => {
+                    modal.gh_picker_open = false;
+                    modal.clone_error = None;
+                    modal.skills.retain(|s| {
+                        !is_language_best_practice_preset(&s.id) && !is_research_preset(&s.id)
+                    });
+                    let dt_skill = default_data_transform_skill();
+                    if !modal.skills.iter().any(|s| s.id == dt_skill.id) {
+                        modal.skill_notice = Some(format!(
+                            "Auto-loaded {} preset for Data Transform tickets.",
+                            dt_skill.name
+                        ));
+                        modal.skills.insert(0, dt_skill);
+                    } else {
+                        modal.skill_notice = Some(format!(
+                            "✓ {} already installed (kept, no duplicate).",
+                            dt_skill.name
+                        ));
+                    }
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_dbt_auto_install(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.dt_auto_install_tools = !modal.dt_auto_install_tools;
+            cx.notify();
+        }
+    }
+
+    pub fn install_data_toolchain_from_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        if modal.dt_installing_tools {
+            return;
+        }
+        modal.dt_installing_tools = true;
+        modal.dt_install_notice = Some("Installing official dbt v2.0 & DuckDB CLI…".into());
+        modal.dt_install_error = None;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = bg.spawn(async move { ensure_data_toolchain() }).await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(modal) = app.create_modal.as_mut() {
+                    modal.dt_installing_tools = false;
+                    match res {
+                        Ok(status) => {
+                            let dbt_v = status.dbt_version.clone().unwrap_or_else(|| "dbt ready".into());
+                            let duck_v = status.duckdb_version.clone().unwrap_or_else(|| "duckdb ready".into());
+                            modal.dt_toolchain = status;
+                            modal.dt_install_notice = Some(format!("✓ Ready: {dbt_v} | {duck_v}"));
+                            modal.dt_install_error = None;
+                        }
+                        Err(err) => {
+                            modal.dt_toolchain = crate::data_transform::detect_data_toolchain();
+                            modal.dt_install_notice = None;
+                            modal.dt_install_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_data_source_path(&mut self, selected: PathBuf, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            let ws_raw = modal.workspace.read(cx).text();
+            let ws_path = PathBuf::from(ws_raw.trim());
+            let rel = relativize_to_workspace(&ws_path, &selected);
+            modal.dt_data_source.update(cx, |i, cx| i.set_text(rel, cx));
+            modal.dt_schema_error = None;
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn import_data_source_url(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        if modal.dt_importing_url {
+            return;
+        }
+        let url = modal.dt_data_url.read(cx).text().trim().to_string();
+        if url.is_empty() {
+            modal.dt_url_error = Some("Enter a dataset URL (http:// or https://) first.".into());
+            cx.notify();
+            return;
+        }
+        let ws_dir = PathBuf::from(modal.workspace.read(cx).text().trim());
+        let target_folder = modal.dt_data_source.read(cx).text().trim().to_string();
+        modal.dt_importing_url = true;
+        modal.dt_url_notice = None;
+        modal.dt_url_error = None;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = bg
+                .spawn(async move { import_data_source_url(&ws_dir, &target_folder, &url) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(modal) = app.create_modal.as_mut() {
+                    modal.dt_importing_url = false;
+                    match res {
+                        Ok(imported) => {
+                            modal.dt_data_url.update(cx, |i, cx| i.set_text(String::new(), cx));
+                            modal.dt_url_notice = Some(format!(
+                                "✓ Downloaded `{}` ({} bytes)",
+                                imported.saved_rel_path, imported.bytes_written
+                            ));
+                            modal.dt_url_error = None;
+                        }
+                        Err(err) => {
+                            modal.dt_url_notice = None;
+                            modal.dt_url_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn inspect_data_source_schema(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.as_mut() else {
+            return;
+        };
+        if modal.dt_inspecting_schema {
+            return;
+        }
+        let ws_dir = PathBuf::from(modal.workspace.read(cx).text().trim());
+        let raw_source = modal.dt_data_source.read(cx).text();
+        modal.dt_inspecting_schema = true;
+        modal.dt_schema_error = None;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = bg
+                .spawn(async move { inspect_data_source_schemas(&ws_dir, &raw_source) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(modal) = app.create_modal.as_mut() {
+                    modal.dt_inspecting_schema = false;
+                    match res {
+                        Ok(schemas) => {
+                            modal.dt_cached_schemas = schemas;
+                            modal.dt_schema_preview_open = true;
+                            modal.dt_schema_error = None;
+                        }
+                        Err(err) => {
+                            modal.dt_schema_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_schema_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.dt_schema_preview_open = !modal.dt_schema_preview_open;
+            cx.notify();
+        }
+    }
+
+    pub fn set_dbt_catalog_backend(&mut self, backend: CatalogBackend, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.dt_catalog_backend = backend;
+            cx.notify();
+        }
+    }
+
+    pub fn set_dbt_task_kind(&mut self, kind: DbtTaskKind, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.dt_task_kind = kind;
+            cx.notify();
+        }
+    }
+
+    pub fn set_dbt_layer(&mut self, layer: DbtLayer, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.dt_layer = layer;
+            cx.notify();
+        }
+    }
+
+    pub fn set_dbt_materialization(&mut self, mat: DbtMaterialization, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.dt_materialization = mat;
+            cx.notify();
+        }
+    }
+
+    pub fn set_dbt_target(&mut self, target: DbtTarget, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.dt_target = target;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_dbt_required_test(&mut self, test_name: String, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            if let Some(pos) = modal.dt_required_tests.iter().position(|t| t == &test_name) {
+                modal.dt_required_tests.remove(pos);
+            } else {
+                modal.dt_required_tests.push(test_name);
             }
             cx.notify();
         }
@@ -875,6 +1104,88 @@ impl KanbanApp {
         }))
     }
 
+    fn build_data_transform_config_from_modal(
+        modal: &CreateTicketModalState,
+        cx: &Context<Self>,
+    ) -> Result<Option<DataTransformTicketConfig>, String> {
+        if modal.task_type != TaskType::DataTransform {
+            return Ok(None);
+        }
+        let data_source = modal.dt_data_source.read(cx).text().trim().to_string();
+        if data_source.is_empty() {
+            return Err("Data source folder, file path, or remote URI is required.".into());
+        }
+        let dbt_project_dir = modal.dt_dbt_project_dir.read(cx).text().trim().to_string();
+        if dbt_project_dir.is_empty() {
+            return Err("dbt project folder is required.".into());
+        }
+        let project_name = {
+            let v = modal.dt_project_name.read(cx).text().trim().to_string();
+            if v.is_empty() {
+                "analytics_lake".to_string()
+            } else {
+                v
+            }
+        };
+        let profile_name = {
+            let v = modal.dt_profile_name.read(cx).text().trim().to_string();
+            if v.is_empty() {
+                format!("{project_name}_duckdb")
+            } else {
+                v
+            }
+        };
+        let catalog_name = {
+            let v = modal.dt_catalog_name.read(cx).text().trim().to_string();
+            if v.is_empty() {
+                crate::data_transform::DEFAULT_CATALOG_NAME.to_string()
+            } else {
+                v
+            }
+        };
+        let output_lake_dir = {
+            let v = modal.dt_output_lake_dir.read(cx).text().trim().to_string();
+            if v.is_empty() {
+                crate::data_transform::DEFAULT_OUTPUT_LAKE_DIR.to_string()
+            } else {
+                v
+            }
+        };
+        let catalog_metadata_or_uri = {
+            let v = modal
+                .dt_catalog_metadata_or_uri
+                .read(cx)
+                .text()
+                .trim()
+                .to_string();
+            if v.is_empty() {
+                crate::data_transform::DEFAULT_CATALOG_METADATA_PATH.to_string()
+            } else {
+                v
+            }
+        };
+        Ok(Some(DataTransformTicketConfig {
+            data_source,
+            project_name,
+            profile_name,
+            dbt_project_dir,
+            catalog_backend: modal.dt_catalog_backend,
+            catalog_name,
+            output_lake_dir,
+            catalog_metadata_or_uri,
+            task_kind: modal.dt_task_kind,
+            target_models: parse_csv_tokens(&modal.dt_target_models.read(cx).text()),
+            layer: modal.dt_layer,
+            materialization: modal.dt_materialization,
+            primary_keys: parse_csv_tokens(&modal.dt_primary_keys.read(cx).text()),
+            dbt_target: modal.dt_target,
+            required_tests: modal.dt_required_tests.clone(),
+            extra_constraints: modal.dt_extra_constraints.read(cx).text().trim().to_string(),
+            auto_install_tools: modal.dt_auto_install_tools,
+            cached_schemas: modal.dt_cached_schemas.clone(),
+        }))
+    }
+
     pub fn submit_create_ticket(&mut self, cx: &mut Context<Self>) {
         let Some(modal) = self.create_modal.as_ref() else {
             return;
@@ -929,18 +1240,45 @@ impl KanbanApp {
             }
         };
 
-        match self.store.create_ticket_full(
-            NewTicketInput {
-                objective,
-                description,
-                acceptance_criteria,
-                workspace_dir,
-            },
-            task_type,
-            coding,
-            research,
-            skills,
-        ) {
+        let data_transform = match Self::build_data_transform_config_from_modal(modal, cx) {
+            Ok(dt) => dt,
+            Err(err) => {
+                if let Some(m) = self.create_modal.as_mut() {
+                    m.error = Some(err);
+                    m.scroll_handle.scroll_to_bottom();
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let create_res = if let Some(dt_cfg) = data_transform {
+            self.store.create_ticket_with_data_transform(
+                NewTicketInput {
+                    objective,
+                    description,
+                    acceptance_criteria,
+                    workspace_dir,
+                },
+                dt_cfg,
+                skills,
+            )
+        } else {
+            self.store.create_ticket_full(
+                NewTicketInput {
+                    objective,
+                    description,
+                    acceptance_criteria,
+                    workspace_dir,
+                },
+                task_type,
+                coding,
+                research,
+                skills,
+            )
+        };
+
+        match create_res {
             Ok(_) => {
                 self.create_modal = None;
                 self.scrum.wake();
@@ -978,6 +1316,9 @@ impl KanbanApp {
         let skills = modal.skills.clone();
         let task_type = modal.task_type;
         let coding = Self::build_coding_config_from_modal(modal, cx).ok().flatten();
+        let data_transform = Self::build_data_transform_config_from_modal(modal, cx)
+            .ok()
+            .flatten();
         let research = if task_type == TaskType::Research {
             let src = modal.source_docs_subfolder.read(cx).text();
             let out = modal.output_folder.read(cx).text();
@@ -1016,6 +1357,7 @@ impl KanbanApp {
             task_type,
             coding,
             research,
+            data_transform,
         });
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1437,8 +1779,156 @@ impl KanbanApp {
         if let Some(panel) = self.detail_panel.as_mut() {
             panel.preview_file_rel_path = None;
             panel.preview_file_content = None;
+            panel.editing_file_rel_path = None;
+            panel.file_editor_original.clear();
+            panel.file_editor_notice = None;
+            panel.file_editor_error = None;
             cx.notify();
         }
+    }
+
+    pub fn open_detail_file_editor(
+        &mut self,
+        workspace_dir: PathBuf,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.detail_panel.as_mut() else {
+            return;
+        };
+        if panel.editing_file_rel_path.as_deref() == Some(rel_path.as_str()) {
+            panel.editing_file_rel_path = None;
+            panel.file_editor_notice = None;
+            panel.file_editor_error = None;
+            cx.notify();
+            return;
+        }
+        let full = workspace_dir.join(&rel_path);
+        match std::fs::read_to_string(&full) {
+            Ok(content) => {
+                panel.editing_file_rel_path = Some(rel_path);
+                panel.file_editor_original = content.clone();
+                panel.file_editor_input.update(cx, |i, cx| i.set_text(content, cx));
+                panel.file_editor_notice = None;
+                panel.file_editor_error = None;
+                cx.notify();
+            }
+            Err(err) => {
+                panel.file_editor_error = Some(format!("Failed to read `{rel_path}`: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn save_detail_file_edits(&mut self, ticket_id: String, cx: &mut Context<Self>) -> bool {
+        let Some(ticket) = self.store.get_ticket(&ticket_id) else {
+            return false;
+        };
+        let dt_cfg = ticket.data_transform.clone().unwrap_or_default();
+        let Some(panel) = self.detail_panel.as_mut() else {
+            return false;
+        };
+        let Some(rel_path) = panel.editing_file_rel_path.clone() else {
+            return true;
+        };
+        let content = panel.file_editor_input.read(cx).text();
+        match save_workspace_file_safe(&ticket.workspace_dir, &dt_cfg, &rel_path, &content) {
+            Ok(()) => {
+                panel.file_editor_original = content;
+                panel.file_editor_notice = Some(format!("✓ Saved `{rel_path}`."));
+                panel.file_editor_error = None;
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                panel.file_editor_notice = None;
+                panel.file_editor_error = Some(err);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn revert_detail_file_edits(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            let orig = panel.file_editor_original.clone();
+            panel.file_editor_input.update(cx, |i, cx| i.set_text(orig, cx));
+            panel.file_editor_notice = Some("Reverted unsaved edits.".into());
+            panel.file_editor_error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn save_and_rerun_dbt_build(
+        &mut self,
+        ticket_id: String,
+        promote_to_done_on_pass: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.save_detail_file_edits(ticket_id.clone(), cx) {
+            return;
+        }
+        if let Some(panel) = self.detail_panel.as_mut() {
+            if panel.dbt_rerun_busy {
+                return;
+            }
+            panel.dbt_rerun_busy = true;
+            panel.file_editor_notice = Some(if promote_to_done_on_pass {
+                "Running approved `dbt build --target prod`…".into()
+            } else {
+                "Running `dbt parse` → `dbt compile` → `dbt build`…".into()
+            });
+            panel.file_editor_error = None;
+        }
+        cx.notify();
+
+        let rx = self
+            .scrum
+            .rerun_dbt_build(&ticket_id, promote_to_done_on_pass);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome = match rx.await {
+                Ok(res) => res,
+                Err(_) => Err("dbt rerun was cancelled.".to_string()),
+            };
+            let _ = this.update(cx, |app, cx| {
+                if let Some(panel) = app.detail_panel.as_mut() {
+                    panel.dbt_rerun_busy = false;
+                    match outcome {
+                        Ok(metrics) => {
+                            panel.file_editor_notice = Some(format!(
+                                "✓ dbt build --target {} passed ({} models, {} tests passed).",
+                                metrics.target_executed,
+                                metrics.models_built,
+                                metrics.tests_passed
+                            ));
+                            panel.file_editor_error = None;
+                        }
+                        Err(err) => {
+                            panel.file_editor_notice = None;
+                            panel.file_editor_error = Some(err);
+                        }
+                    }
+                }
+                app.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_and_rerun_agent_with_edits(&mut self, ticket_id: String, cx: &mut Context<Self>) {
+        if !self.save_detail_file_edits(ticket_id.clone(), cx) {
+            return;
+        }
+        let edited_rel = self
+            .detail_panel
+            .as_ref()
+            .and_then(|p| p.editing_file_rel_path.clone())
+            .unwrap_or_else(|| "dbt config/YAML/SQL files".to_string());
+        let note = format!(
+            "Human revised `{edited_rel}` in-app. Please preserve these manual edits, update dependent dbt YAML/SQL if needed, and re-verify with `dbt parse`, `dbt compile`, and `dbt build --target dev`."
+        );
+        let _ = self.store.add_comment(&ticket_id, "Human", note);
+        self.move_ticket_and_sync(&ticket_id, Column::ToDo, cx);
     }
 
     pub fn toggle_detail_skill(&mut self, skill_id: String, cx: &mut Context<Self>) {
@@ -1668,6 +2158,17 @@ impl KanbanApp {
                 truncate_label(&r.output_folder, 16)
             )
         });
+        let dt_badge = ticket.data_transform_config().map(|dt| {
+            format!("🔄 Data • {}", dt.dbt_target.label())
+        });
+        let dt_gate_badge = ticket.requires_prod_approval();
+        let dt_path_label = ticket.data_transform_config().map(|dt| {
+            format!(
+                "🗄 {} → {}",
+                truncate_label(&dt.data_source, 16),
+                truncate_label(&dt.catalog_name, 14)
+            )
+        });
 
         div()
             .id(gpui::SharedString::from(format!("card-{tid}")))
@@ -1698,6 +2199,7 @@ impl KanbanApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
                             .child(
@@ -1735,6 +2237,34 @@ impl KanbanApp {
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(rgb(0xd8b4fe))
                                         .child(badge),
+                                )
+                            })
+                            .when_some(dt_badge, |row, badge| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(0xf59e0b22))
+                                        .border_1()
+                                        .border_color(rgba(0xf59e0b55))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(0xfcd34d))
+                                        .child(badge),
+                                )
+                            })
+                            .when(dt_gate_badge, |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(0xf59e0b33))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xfde68a))
+                                        .child("🛡 Gate"),
                                 )
                             }),
                     ),
@@ -1782,10 +2312,20 @@ impl KanbanApp {
                         .child(lbl),
                 )
             })
-            // Evaluation status pills (Automated Test Suite + Research Quality Scores + Independent Review)
+            // Source -> Catalog chip for Data Transform tickets
+            .when_some(dt_path_label, |this, lbl| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xfcd34d))
+                        .child(lbl),
+                )
+            })
+            // Evaluation status pills (Automated Test Suite + Research Quality Scores + dbt Build + Independent Review)
             .when(
                 ticket.latest_test_evaluation.is_some()
                     || ticket.latest_research_quality.is_some()
+                    || ticket.latest_data_transform_metrics.is_some()
                     || ticket.latest_review_result.is_some(),
                 |this| {
                     this.child(
@@ -1810,6 +2350,30 @@ impl KanbanApp {
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(fg)
                                         .child(label),
+                                )
+                            })
+                            .when_some(ticket.latest_data_transform_metrics.as_ref(), |row, dt_m| {
+                                let ok = dt_m.all_checks_passed();
+                                let (bg, fg) = if ok {
+                                    (rgba(0x10b98122), rgb(0x6ee7b7))
+                                } else {
+                                    (rgba(0xef444422), rgb(0xfca5a5))
+                                };
+                                let lbl = if ok {
+                                    format!("✓ dbt PASS ({} tests)", dt_m.tests_passed)
+                                } else {
+                                    format!("✗ dbt FAIL ({} err)", dt_m.tests_failed)
+                                };
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(bg)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(lbl),
                                 )
                             })
                             .when_some(ticket.latest_research_quality.as_ref(), |row, q| {

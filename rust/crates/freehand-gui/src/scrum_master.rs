@@ -1,7 +1,9 @@
 use crate::agent::{
-    generate_ticket_draft, run_chat_turn, run_done_consolidation, run_execution_agent,
-    run_human_comment_distillation, run_review_agent, LlmClient, TicketDraft, TicketDraftRequest,
+    generate_ticket_draft, run_chat_turn, run_data_transform_direct_rerun, run_done_consolidation,
+    run_execution_agent, run_human_comment_distillation, run_review_agent, LlmClient, TicketDraft,
+    TicketDraftRequest,
 };
+use crate::data_transform::DataTransformRunMetrics;
 use crate::model::{now_ms, BoardStore, ChatRole, Column};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,6 +40,12 @@ struct DraftJob {
     reply_tx: oneshot::Sender<std::result::Result<TicketDraft, String>>,
 }
 
+struct DbtRerunJob {
+    ticket_id: String,
+    promote_to_done_on_pass: bool,
+    reply_tx: oneshot::Sender<std::result::Result<DataTransformRunMetrics, String>>,
+}
+
 #[derive(Clone)]
 pub struct ScrumMasterHandle {
     wake: Arc<Notify>,
@@ -45,6 +53,7 @@ pub struct ScrumMasterHandle {
     chat_tx: mpsc::UnboundedSender<(String, String)>,
     memory_tx: mpsc::UnboundedSender<MemoryJob>,
     draft_tx: mpsc::UnboundedSender<DraftJob>,
+    dbt_rerun_tx: mpsc::UnboundedSender<DbtRerunJob>,
     shutdown: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
 }
@@ -90,6 +99,26 @@ impl ScrumMasterHandle {
         reply_rx
     }
 
+    pub fn rerun_dbt_build(
+        &self,
+        ticket_id: &str,
+        promote_to_done_on_pass: bool,
+    ) -> oneshot::Receiver<std::result::Result<DataTransformRunMetrics, String>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .dbt_rerun_tx
+            .send(DbtRerunJob {
+                ticket_id: ticket_id.to_string(),
+                promote_to_done_on_pass,
+                reply_tx,
+            })
+            .is_ok()
+        {
+            self.wake.notify_one();
+        }
+        reply_rx
+    }
+
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.wake.notify_one();
@@ -107,11 +136,13 @@ pub struct ScrumMaster {
     chat_workers: HashMap<String, JoinHandle<()>>,
     memory_workers: Vec<JoinHandle<()>>,
     draft_workers: Vec<JoinHandle<()>>,
+    dbt_rerun_workers: Vec<JoinHandle<()>>,
     wake: Arc<Notify>,
     cancel_rx: mpsc::UnboundedReceiver<String>,
     chat_rx: mpsc::UnboundedReceiver<(String, String)>,
     memory_rx: mpsc::UnboundedReceiver<MemoryJob>,
     draft_rx: mpsc::UnboundedReceiver<DraftJob>,
+    dbt_rerun_rx: mpsc::UnboundedReceiver<DbtRerunJob>,
     shutdown: Arc<AtomicBool>,
     active_workers: Arc<AtomicUsize>,
     override_interval: Option<Duration>,
@@ -124,6 +155,7 @@ impl ScrumMaster {
         let (chat_tx, chat_rx) = mpsc::unbounded_channel();
         let (memory_tx, memory_rx) = mpsc::unbounded_channel();
         let (draft_tx, draft_rx) = mpsc::unbounded_channel();
+        let (dbt_rerun_tx, dbt_rerun_rx) = mpsc::unbounded_channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let handle = ScrumMasterHandle {
@@ -132,6 +164,7 @@ impl ScrumMaster {
             chat_tx,
             memory_tx,
             draft_tx,
+            dbt_rerun_tx,
             shutdown: shutdown.clone(),
             active_workers: active_workers.clone(),
         };
@@ -142,11 +175,13 @@ impl ScrumMaster {
             chat_workers: HashMap::new(),
             memory_workers: Vec::new(),
             draft_workers: Vec::new(),
+            dbt_rerun_workers: Vec::new(),
             wake,
             cancel_rx,
             chat_rx,
             memory_rx,
             draft_rx,
+            dbt_rerun_rx,
             shutdown,
             active_workers,
             override_interval: None,
@@ -187,6 +222,9 @@ impl ScrumMaster {
             handle.abort();
         }
         for handle in self.draft_workers.drain(..) {
+            handle.abort();
+        }
+        for handle in self.dbt_rerun_workers.drain(..) {
             handle.abort();
         }
         self.active_workers.store(0, Ordering::Release);
@@ -262,6 +300,22 @@ impl ScrumMaster {
                 let _ = job.reply_tx.send(res);
             });
             self.draft_workers.push(handle);
+        }
+
+        // 1e. Prune finished direct dbt rerun workers and dispatch new requests.
+        self.dbt_rerun_workers.retain(|h| !h.is_finished());
+        while let Ok(job) = self.dbt_rerun_rx.try_recv() {
+            let store = self.store.clone();
+            let handle = tokio::spawn(async move {
+                let res = run_data_transform_direct_rerun(
+                    store,
+                    job.ticket_id,
+                    job.promote_to_done_on_pass,
+                )
+                .await;
+                let _ = job.reply_tx.send(res);
+            });
+            self.dbt_rerun_workers.push(handle);
         }
 
         // 2. Prune finished worker handles.

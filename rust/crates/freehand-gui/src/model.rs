@@ -1,6 +1,9 @@
 use crate::coding::{
     CodingTicketConfig, ProgrammingLanguage, TaskType, TestEvaluationResult,
 };
+use crate::data_transform::{
+    DataTransformRunMetrics, DataTransformTicketConfig, DatasetSchemaPreview,
+};
 use crate::memory::{ticket_group, MemoryStore};
 use crate::research::{
     DecisionModelMode, ResearchQualityScores, ResearchRunMetrics, ResearchTicketConfig,
@@ -107,6 +110,7 @@ pub enum TraceKind {
     ToolOutput,
     TestRun,
     SagSearch,
+    DataTransform,
     SelfReview,
     AgentReview,
     GapAnalysis,
@@ -125,6 +129,7 @@ impl TraceKind {
             TraceKind::ToolOutput => "OUTPUT",
             TraceKind::TestRun => "TESTS",
             TraceKind::SagSearch => "SAG2",
+            TraceKind::DataTransform => "DBT",
             TraceKind::SelfReview => "SELF-REVIEW",
             TraceKind::AgentReview => "AGENT-REVIEW",
             TraceKind::GapAnalysis => "GAP ANALYSIS",
@@ -143,6 +148,7 @@ impl TraceKind {
             TraceKind::ToolOutput => 0x475569,
             TraceKind::TestRun => 0x10b981,
             TraceKind::SagSearch => 0xa855f7,
+            TraceKind::DataTransform => 0xf59e0b,
             TraceKind::SelfReview => 0xa78bfa,
             TraceKind::AgentReview => 0xc084fc,
             TraceKind::GapAnalysis => 0xf59e0b,
@@ -234,13 +240,18 @@ pub struct ReviewResult {
 pub enum RunStage {
     Cloning,
     Ingesting,
+    Installing,
+    Discovering,
     Planning,
     Executing,
+    Generating,
     Retrieving,
     Drafting,
     Testing,
+    Compiling,
     SelfReviewing,
     AgentReviewing,
+    Building,
 }
 
 impl RunStage {
@@ -248,13 +259,18 @@ impl RunStage {
         match self {
             RunStage::Cloning => "Cloning Repo",
             RunStage::Ingesting => "Ingesting Docs",
+            RunStage::Installing => "Installing Tools",
+            RunStage::Discovering => "Discovering Schemas",
             RunStage::Planning => "Planning",
             RunStage::Executing => "Executing",
+            RunStage::Generating => "Generating dbt Files",
             RunStage::Retrieving => "SAG2 Retrieval",
             RunStage::Drafting => "Writing Report",
             RunStage::Testing => "Running Tests",
+            RunStage::Compiling => "Compiling & Testing",
             RunStage::SelfReviewing => "Self-Review",
             RunStage::AgentReviewing => "Agent Review",
+            RunStage::Building => "Building Lake",
         }
     }
 
@@ -262,24 +278,29 @@ impl RunStage {
         match self {
             RunStage::Cloning => "Cloning",
             RunStage::Ingesting => "Ingesting",
+            RunStage::Installing => "Install",
+            RunStage::Discovering => "Discover",
             RunStage::Planning => "Planning",
             RunStage::Executing => "Executing",
+            RunStage::Generating => "Generate",
             RunStage::Retrieving => "Retrieving",
             RunStage::Drafting => "Writing",
             RunStage::Testing => "Testing",
+            RunStage::Compiling => "Compile",
             RunStage::SelfReviewing => "Self-Review",
             RunStage::AgentReviewing => "Review",
+            RunStage::Building => "Build",
         }
     }
 
     pub fn step_index(self) -> usize {
         match self {
-            RunStage::Cloning | RunStage::Ingesting => 0,
-            RunStage::Planning => 1,
-            RunStage::Executing | RunStage::Retrieving => 2,
-            RunStage::Drafting | RunStage::Testing => 3,
+            RunStage::Cloning | RunStage::Ingesting | RunStage::Installing => 0,
+            RunStage::Planning | RunStage::Discovering => 1,
+            RunStage::Executing | RunStage::Retrieving | RunStage::Generating => 2,
+            RunStage::Drafting | RunStage::Testing | RunStage::Compiling => 3,
             RunStage::SelfReviewing => 4,
-            RunStage::AgentReviewing => 5,
+            RunStage::AgentReviewing | RunStage::Building => 5,
         }
     }
 }
@@ -336,6 +357,10 @@ pub struct Ticket {
     #[serde(default)]
     pub latest_research_metrics: Option<ResearchRunMetrics>,
     #[serde(default)]
+    pub data_transform: Option<DataTransformTicketConfig>,
+    #[serde(default)]
+    pub latest_data_transform_metrics: Option<DataTransformRunMetrics>,
+    #[serde(default)]
     pub skills: Vec<InstalledSkill>,
     #[serde(default)]
     pub trace: Vec<TraceEntry>,
@@ -354,6 +379,10 @@ impl Ticket {
         self.task_type == TaskType::Research
     }
 
+    pub fn is_data_transform(&self) -> bool {
+        self.task_type == TaskType::DataTransform
+    }
+
     pub fn coding_config(&self) -> Option<&CodingTicketConfig> {
         if self.is_coding() {
             self.coding.as_ref()
@@ -368,6 +397,33 @@ impl Ticket {
         } else {
             None
         }
+    }
+
+    pub fn data_transform_config(&self) -> Option<&DataTransformTicketConfig> {
+        if self.is_data_transform() {
+            self.data_transform.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub fn requires_prod_approval(&self) -> bool {
+        if !self.is_data_transform() {
+            return false;
+        }
+        let cfg_requires = self
+            .data_transform
+            .as_ref()
+            .is_some_and(|c| c.requires_human_approval());
+        let metrics_requires = self
+            .latest_data_transform_metrics
+            .as_ref()
+            .is_some_and(|m| m.requires_human_approval && !m.prod_build_executed);
+        let prod_done = self
+            .latest_data_transform_metrics
+            .as_ref()
+            .is_some_and(|m| m.prod_build_executed);
+        (cfg_requires || metrics_requires) && !prod_done
     }
 
     pub fn is_coding_with_tests(&self) -> bool {
@@ -715,13 +771,17 @@ impl BoardStore {
 
         let coding = match task_type {
             TaskType::Coding => Some(coding.unwrap_or_default()),
-            TaskType::Research | TaskType::General => None,
+            TaskType::Research | TaskType::DataTransform | TaskType::General => None,
         };
         let research = match task_type {
             TaskType::Research => Some(ResearchTicketConfig::default()),
-            TaskType::Coding | TaskType::General => None,
+            TaskType::Coding | TaskType::DataTransform | TaskType::General => None,
         };
-        self.create_ticket_internal(input, task_type, coding, research, skills)
+        let data_transform = match task_type {
+            TaskType::DataTransform => Some(DataTransformTicketConfig::default()),
+            TaskType::Coding | TaskType::Research | TaskType::General => None,
+        };
+        self.create_ticket_internal(input, task_type, coding, research, data_transform, skills)
     }
 
     pub fn create_ticket_full(
@@ -734,13 +794,33 @@ impl BoardStore {
     ) -> Result<Ticket> {
         let coding = match task_type {
             TaskType::Coding => Some(coding.unwrap_or_default()),
-            TaskType::Research | TaskType::General => None,
+            TaskType::Research | TaskType::DataTransform | TaskType::General => None,
         };
         let research = match task_type {
             TaskType::Research => Some(research.unwrap_or_default()),
-            TaskType::Coding | TaskType::General => None,
+            TaskType::Coding | TaskType::DataTransform | TaskType::General => None,
         };
-        self.create_ticket_internal(input, task_type, coding, research, skills)
+        let data_transform = match task_type {
+            TaskType::DataTransform => Some(DataTransformTicketConfig::default()),
+            TaskType::Coding | TaskType::Research | TaskType::General => None,
+        };
+        self.create_ticket_internal(input, task_type, coding, research, data_transform, skills)
+    }
+
+    pub fn create_ticket_with_data_transform(
+        &self,
+        input: NewTicketInput,
+        data_transform: DataTransformTicketConfig,
+        skills: Vec<InstalledSkill>,
+    ) -> Result<Ticket> {
+        self.create_ticket_internal(
+            input,
+            TaskType::DataTransform,
+            None,
+            None,
+            Some(data_transform),
+            skills,
+        )
     }
 
     fn create_ticket_internal(
@@ -749,6 +829,7 @@ impl BoardStore {
         task_type: TaskType,
         coding: Option<CodingTicketConfig>,
         research: Option<ResearchTicketConfig>,
+        data_transform: Option<DataTransformTicketConfig>,
         skills: Vec<InstalledSkill>,
     ) -> Result<Ticket> {
         let objective = input.objective.trim().to_string();
@@ -800,6 +881,18 @@ impl BoardStore {
                 ));
             }
         }
+        if let Some(dt) = &data_transform {
+            detail_parts.push(format!(
+                "Data source: `{}` -> dbt project `{}` ({}, target: `{}`).",
+                dt.data_source,
+                dt.dbt_project_dir,
+                dt.catalog_backend.short_label(),
+                dt.dbt_target.label()
+            ));
+            if dt.requires_human_approval() {
+                detail_parts.push("Policy gate: requires human approval before prod/migration promotion.".into());
+            }
+        }
         if !skills.is_empty() {
             let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
             detail_parts.push(format!(
@@ -847,6 +940,8 @@ impl BoardStore {
             research,
             latest_research_quality: None,
             latest_research_metrics: None,
+            data_transform,
+            latest_data_transform_metrics: None,
             skills,
             trace: vec![TraceEntry {
                 timestamp_ms: ts,
@@ -1413,6 +1508,98 @@ impl BoardStore {
             }
             ticket.latest_research_quality = Some(quality);
             ticket.last_heartbeat_ms = Some(ts);
+            ticket.updated_at_ms = ts;
+            self.persist_state_locked(&guard)?;
+            drop(guard);
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn set_data_transform_metrics(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        metrics: DataTransformRunMetrics,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() != Some(run_id) {
+                return Ok(());
+            }
+            ticket.latest_data_transform_metrics = Some(metrics);
+            ticket.last_heartbeat_ms = Some(ts);
+            ticket.updated_at_ms = ts;
+            self.persist_state_locked(&guard)?;
+            drop(guard);
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn set_data_transform_cached_schemas(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        schemas: Vec<DatasetSchemaPreview>,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() != Some(run_id) {
+                return Ok(());
+            }
+            if let Some(dt) = ticket.data_transform.as_mut() {
+                dt.cached_schemas = schemas;
+            }
+            ticket.last_heartbeat_ms = Some(ts);
+            ticket.updated_at_ms = ts;
+            self.persist_state_locked(&guard)?;
+            drop(guard);
+            self.bump();
+        }
+        Ok(())
+    }
+
+    /// Updates DataTransform metrics and appends a trace entry outside of an active agent run
+    /// (used for post-completion direct `dbt build` reruns and `Approve & Build (prod) -> Done`).
+    pub fn update_data_transform_metrics_manual(
+        &self,
+        ticket_id: &str,
+        metrics: DataTransformRunMetrics,
+        trace_title: String,
+        trace_detail: String,
+        promote_to_done: bool,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            let iter = ticket.current_iteration;
+            let passed = metrics.all_checks_passed();
+            ticket.latest_data_transform_metrics = Some(metrics);
+            ticket.trace.push(TraceEntry {
+                timestamp_ms: ts,
+                iteration: iter,
+                kind: if passed {
+                    TraceKind::DataTransform
+                } else {
+                    TraceKind::Error
+                },
+                title: trace_title,
+                detail: trace_detail,
+            });
+            if promote_to_done && passed && ticket.column != Column::Done {
+                ticket.column = Column::Done;
+                ticket.completed_at_ms = Some(ts);
+                ticket.trace.push(TraceEntry {
+                    timestamp_ms: ts,
+                    iteration: iter,
+                    kind: TraceKind::StatusChange,
+                    title: "Promoted to Done after dbt prod build".into(),
+                    detail: "Approved and verified dbt build --target prod passed.".into(),
+                });
+            }
             ticket.updated_at_ms = ts;
             self.persist_state_locked(&guard)?;
             drop(guard);

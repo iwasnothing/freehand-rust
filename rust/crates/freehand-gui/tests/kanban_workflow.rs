@@ -2325,6 +2325,378 @@ async fn research_parallel_queries_and_shallow_html_warning_e2e() {
     assert!(preview.content.contains("NIST Risk Assessment"));
 }
 
+#[cfg(unix)]
+mod data_transform_e2e_tests {
+    use super::*;
+    use freehand_gui::agent::run_data_transform_direct_rerun;
+    use freehand_gui::data_transform::{
+        list_dbt_workspace_files, save_workspace_file_safe, CatalogBackend,
+        DataTransformTicketConfig, DbtTarget,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    static PATH_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct FakeToolchainGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        orig_path: String,
+    }
+
+    impl FakeToolchainGuard {
+        fn install_in(bin_dir: &std::path::Path) -> Self {
+            let lock = PATH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::fs::create_dir_all(bin_dir).unwrap();
+
+            let dbt_script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "dbt-fusion 2.0.0-test"
+  exit 0
+fi
+if [ ! -f "dbt_project.yml" ]; then
+  echo "ERROR: dbt_project.yml not found" >&2
+  exit 1
+fi
+CMD="$1"
+case "$CMD" in
+  parse)
+    mkdir -p target/info_schema/v1
+    echo "Parsed dbt v2.0 project successfully"
+    exit 0
+    ;;
+  compile)
+    echo "Compiled dbt v2.0 project successfully"
+    exit 0
+    ;;
+  build)
+    if grep -q "FAIL_TEST" models/marts/schema.yml 2>/dev/null; then
+      echo "FAIL unique_daily_revenue_order_date"
+      echo "Done. PASS=1 WARN=0 ERROR=1 SKIP=0 TOTAL=2"
+      exit 1
+    fi
+    mkdir -p ../data/lake
+    printf "PAR1fake" > ../data/lake/daily_revenue.parquet
+    echo "OK created sql table model stg_orders"
+    echo "OK created sql table model daily_revenue"
+    echo "PASS unique_daily_revenue_order_date"
+    echo "PASS not_null_daily_revenue_order_date"
+    echo "Done. PASS=4 WARN=0 ERROR=0 SKIP=0 TOTAL=4"
+    exit 0
+    ;;
+  *)
+    echo "Unknown dbt command: $CMD" >&2
+    exit 1
+    ;;
+esac
+"#;
+            let duckdb_script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "v1.2.1-test"
+  exit 0
+fi
+echo '[{"column_name":"order_id","column_type":"BIGINT","null":"NO"},{"column_name":"order_date","column_type":"DATE","null":"NO"},{"column_name":"amount","column_type":"DOUBLE","null":"YES"}]'
+exit 0
+"#;
+            let dbt_path = bin_dir.join("dbt");
+            let duckdb_path = bin_dir.join("duckdb");
+            std::fs::write(&dbt_path, dbt_script).unwrap();
+            std::fs::write(&duckdb_path, duckdb_script).unwrap();
+            std::fs::set_permissions(&dbt_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&duckdb_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let orig_path = std::env::var("PATH").unwrap_or_default();
+            let new_path = format!("{}:{}", bin_dir.display(), orig_path);
+            std::env::set_var("PATH", new_path);
+
+            Self {
+                _lock: lock,
+                orig_path,
+            }
+        }
+    }
+
+    impl Drop for FakeToolchainGuard {
+        fn drop(&mut self) {
+            std::env::set_var("PATH", &self.orig_path);
+        }
+    }
+
+    fn bash_gen_all_dbt_files_cmd() -> &'static str {
+        r#"mkdir -p dbt_project/models/staging dbt_project/models/marts freehand-config
+cat > dbt_project/dbt_project.yml << 'EOF'
+name: 'shop_analytics'
+version: '1.0.0'
+profile: 'shop_analytics_duckdb'
+flags:
+  use_catalogs_v2: true
+model-paths: ["models"]
+EOF
+cat > dbt_project/profiles.yml << 'EOF'
+shop_analytics_duckdb:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ":memory:"
+    prod:
+      type: duckdb
+      path: ":memory:"
+EOF
+cat > dbt_project/catalogs.yml << 'EOF'
+catalogs:
+  - name: local_lake
+    type: ducklake
+    metadata_path: "../data/lake/catalog.ducklake"
+    data_path: "../data/lake"
+EOF
+cat > dbt_project/models/sources.yml << 'EOF'
+version: 2
+sources:
+  - name: raw
+    tables:
+      - name: orders
+EOF
+cat > dbt_project/models/staging/stg_orders.sql << 'EOF'
+SELECT order_id, order_date, amount
+FROM {{ source('raw', 'orders') }}
+EOF
+cat > dbt_project/models/marts/daily_revenue.sql << 'EOF'
+SELECT order_date, SUM(amount) AS total_revenue
+FROM {{ ref('stg_orders') }}
+GROUP BY 1
+EOF
+cat > dbt_project/models/marts/schema.yml << 'EOF'
+version: 2
+models:
+  - name: daily_revenue
+    columns:
+      - name: order_date
+        tests: [unique, not_null]
+EOF
+cat > freehand-config/policy_gates.toml << 'EOF'
+[mounts]
+read_only = ["data/raw"]
+read_write = ["dbt_project", "data/lake"]
+[gates]
+require_approval = ["dbt build --target prod"]
+EOF
+echo "GENERATED_ALL_DBT_FILES"
+"#
+    }
+
+    #[tokio::test]
+    async fn data_transform_agent_generates_all_dbt_configs_yaml_sql_and_passes_review() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let fake_bin = tmp.path().join("fake-bin");
+        std::fs::create_dir_all(ws.join("data/raw")).unwrap();
+        std::fs::write(ws.join("data/raw/orders.csv"), "order_id,order_date,amount\n1,2026-01-01,42.5\n").unwrap();
+
+        let _guard = FakeToolchainGuard::install_in(&fake_bin);
+        let store = BoardStore::open(&home).unwrap();
+        let dt_cfg = DataTransformTicketConfig {
+            data_source: "data/raw".into(),
+            project_name: "shop_analytics".into(),
+            profile_name: "shop_analytics_duckdb".into(),
+            catalog_backend: CatalogBackend::DuckLake,
+            target_models: vec!["stg_orders".into(), "daily_revenue".into()],
+            primary_keys: vec!["order_date".into()],
+            ..Default::default()
+        };
+
+        let ticket = store
+            .create_ticket_with_data_transform(
+                NewTicketInput {
+                    objective: "Build daily_revenue mart from raw orders".into(),
+                    description: "Stage raw orders and aggregate daily revenue.".into(),
+                    acceptance_criteria: "- All dbt configs, YAML, and SQL generated\n- dbt build --target dev passes".into(),
+                    workspace_dir: ws.clone(),
+                },
+                dt_cfg.clone(),
+                vec![freehand_gui::skills::default_data_transform_skill()],
+            )
+            .unwrap();
+
+        let llm = ScriptedLlm::new(vec![
+            bash_call_response("call_gen", bash_gen_all_dbt_files_cmd()),
+            text_response("Generated all dbt v2.0 configs, YAML sources/tests, SQL models, and policy_gates.toml."),
+            text_response(r#"{"passed":true,"summary":"All dbt configs, YAML, SQL, and tests passed cleanly.","gap_analysis":""}"#),
+        ]);
+
+        let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+        let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+        wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(10)).await;
+        handle.shutdown();
+        let _ = sm_task.await;
+
+        let loaded = store.get_ticket(&ticket.id).unwrap();
+        let metrics = loaded
+            .latest_data_transform_metrics
+            .as_ref()
+            .expect("data transform metrics populated");
+        assert!(metrics.all_checks_passed());
+        assert_eq!(metrics.models_built, 2);
+        assert_eq!(metrics.tests_passed, 2);
+        assert_eq!(metrics.tests_failed, 0);
+        assert!(metrics.lineage_edges.iter().any(|e| e.upstream == "source:raw.orders" && e.downstream == "stg_orders"));
+        assert!(metrics.lineage_edges.iter().any(|e| e.upstream == "stg_orders" && e.downstream == "daily_revenue"));
+        assert!(!metrics.output_parquet_files.is_empty());
+
+        let files = list_dbt_workspace_files(&ws, &dt_cfg);
+        assert!(files.iter().any(|f| f.rel_path == "dbt_project/dbt_project.yml"));
+        assert!(files.iter().any(|f| f.rel_path == "dbt_project/profiles.yml"));
+        assert!(files.iter().any(|f| f.rel_path == "dbt_project/catalogs.yml"));
+        assert!(files.iter().any(|f| f.rel_path == "dbt_project/models/sources.yml"));
+        assert!(files.iter().any(|f| f.rel_path == "dbt_project/models/marts/schema.yml"));
+        assert!(files.iter().any(|f| f.rel_path == "freehand-config/policy_gates.toml"));
+
+        // Verify persistence across store reopen
+        let reopened = BoardStore::open(&home).unwrap();
+        let persisted = reopened.get_ticket(&ticket.id).unwrap();
+        assert!(persisted.latest_data_transform_metrics.unwrap().all_checks_passed());
+    }
+
+    #[tokio::test]
+    async fn data_transform_post_completion_edit_and_direct_dbt_rerun_updates_metrics() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let fake_bin = tmp.path().join("fake-bin");
+        std::fs::create_dir_all(ws.join("data/raw")).unwrap();
+        std::fs::write(ws.join("data/raw/orders.csv"), "order_id,order_date,amount\n1,2026-01-01,10.0\n").unwrap();
+
+        let _guard = FakeToolchainGuard::install_in(&fake_bin);
+        let store = BoardStore::open(&home).unwrap();
+        let dt_cfg = DataTransformTicketConfig::default();
+
+        let ticket = store
+            .create_ticket_with_data_transform(
+                NewTicketInput {
+                    objective: "Edit and rerun dbt config after completion".into(),
+                    description: "Verify direct dbt rerun after user edits YAML.".into(),
+                    acceptance_criteria: "- Direct dbt rerun reflects manual YAML edits".into(),
+                    workspace_dir: ws.clone(),
+                },
+                dt_cfg.clone(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        // Populate dbt project files directly
+        let status = std::process::Command::new("sh")
+            .args(["-c", bash_gen_all_dbt_files_cmd()])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // 1. User introduces a failing test in schema.yml via save_workspace_file_safe
+        save_workspace_file_safe(
+            &ws,
+            &dt_cfg,
+            "dbt_project/models/marts/schema.yml",
+            "version: 2\n# FAIL_TEST\n",
+        )
+        .unwrap();
+
+        let err = run_data_transform_direct_rerun(store.clone(), ticket.id.clone(), false).await;
+        assert!(err.is_err(), "expected failing dbt build after FAIL_TEST edit");
+        let after_fail = store.get_ticket(&ticket.id).unwrap();
+        assert!(!after_fail.latest_data_transform_metrics.as_ref().unwrap().all_checks_passed());
+
+        // 2. User fixes schema.yml and reruns dbt build directly (no LLM calls)
+        save_workspace_file_safe(
+            &ws,
+            &dt_cfg,
+            "dbt_project/models/marts/schema.yml",
+            "version: 2\nmodels:\n  - name: daily_revenue\n",
+        )
+        .unwrap();
+
+        let ok = run_data_transform_direct_rerun(store.clone(), ticket.id.clone(), false)
+            .await
+            .expect("fixed schema.yml should pass direct dbt rerun");
+        assert!(ok.all_checks_passed());
+        let after_pass = store.get_ticket(&ticket.id).unwrap();
+        assert!(after_pass.latest_data_transform_metrics.unwrap().all_checks_passed());
+        assert!(after_pass
+            .trace
+            .iter()
+            .any(|t| t.title.contains("Manual dbt rerun")));
+    }
+
+    #[tokio::test]
+    async fn data_transform_policy_gate_blocks_raw_write_and_gates_prod_approval() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let fake_bin = tmp.path().join("fake-bin");
+        std::fs::create_dir_all(ws.join("data/raw")).unwrap();
+        std::fs::write(ws.join("data/raw/orders.csv"), "order_id,order_date,amount\n1,2026-01-01,99.0\n").unwrap();
+
+        let _guard = FakeToolchainGuard::install_in(&fake_bin);
+        let store = BoardStore::open(&home).unwrap();
+        let dt_cfg = DataTransformTicketConfig {
+            dbt_target: DbtTarget::Prod,
+            ..Default::default()
+        };
+
+        let ticket = store
+            .create_ticket_with_data_transform(
+                NewTicketInput {
+                    objective: "Promote daily_revenue mart to prod with policy gate".into(),
+                    description: "Validate on dev and pause in Human Review for prod approval.".into(),
+                    acceptance_criteria: "- Raw data read-only\n- Prod build gated on approval".into(),
+                    workspace_dir: ws.clone(),
+                },
+                dt_cfg.clone(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        // Agent attempts to delete raw data (must be POLICY DENIED), then generates valid dbt files
+        let llm = ScriptedLlm::new(vec![
+            bash_call_response("call_bad", "rm -rf data/raw/orders.csv"),
+            bash_call_response("call_gen", bash_gen_all_dbt_files_cmd()),
+            text_response("Generated dbt project and validated on dev."),
+            text_response(r#"{"passed":true,"summary":"Dev validated; ready for prod approval.","gap_analysis":""}"#),
+        ]);
+
+        let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+        let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+        wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(10)).await;
+        handle.shutdown();
+        let _ = sm_task.await;
+
+        // Raw data file must still exist untouched, and policy denial must be logged in trace
+        assert!(ws.join("data/raw/orders.csv").is_file());
+        let in_review = store.get_ticket(&ticket.id).unwrap();
+        assert!(in_review
+            .trace
+            .iter()
+            .any(|t| t.detail.contains("[POLICY DENIED]")));
+        assert!(in_review.requires_prod_approval());
+
+        // Human clicks "Approve & Build (prod) -> Done"
+        let prod_metrics = run_data_transform_direct_rerun(store.clone(), ticket.id.clone(), true)
+            .await
+            .expect("approved prod build should pass");
+        assert!(prod_metrics.prod_build_executed);
+        assert_eq!(prod_metrics.target_executed, "prod");
+        assert!(prod_metrics
+            .audit_log_ref
+            .as_deref()
+            .is_some_and(|r| r.contains("journal.jsonl#L")));
+
+        let done_ticket = store.get_ticket(&ticket.id).unwrap();
+        assert_eq!(done_ticket.column, Column::Done);
+        assert!(!done_ticket.requires_prod_approval());
+        assert!(ws.join(".freehand/audit/journal.jsonl").is_file());
+    }
+}
+
+
 
 
 

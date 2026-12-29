@@ -13,18 +13,25 @@ pub const DEFAULT_TEST_TIMEOUT_SECS: u64 = 300;
 pub enum TaskType {
     Coding,
     Research,
+    DataTransform,
     #[default]
     General,
 }
 
 impl TaskType {
     /// Ordered list of task types shown in the Create Task Ticket UI.
-    pub const ALL: [TaskType; 3] = [TaskType::Coding, TaskType::Research, TaskType::General];
+    pub const ALL: [TaskType; 4] = [
+        TaskType::Coding,
+        TaskType::Research,
+        TaskType::DataTransform,
+        TaskType::General,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             TaskType::Coding => "Coding",
             TaskType::Research => "Research",
+            TaskType::DataTransform => "Data Transform",
             TaskType::General => "General",
         }
     }
@@ -33,6 +40,7 @@ impl TaskType {
         match self {
             TaskType::Coding => "💻",
             TaskType::Research => "🔬",
+            TaskType::DataTransform => "🔄",
             TaskType::General => "📋",
         }
     }
@@ -45,6 +53,9 @@ impl TaskType {
             TaskType::Research => {
                 "Analyze local docs & web sources, generate a cited report, and score quality."
             }
+            TaskType::DataTransform => {
+                "Transform Parquet/CSV/JSON data with dbt v2.0 & DuckDB into a tested Parquet lake."
+            }
             TaskType::General => {
                 "Base ticket form for general workspace tasks, documentation, or custom flows."
             }
@@ -55,6 +66,7 @@ impl TaskType {
         match self {
             TaskType::Coding => 0x10b981,
             TaskType::Research => 0xa855f7,
+            TaskType::DataTransform => 0xf59e0b,
             TaskType::General => 0x38bdf8,
         }
     }

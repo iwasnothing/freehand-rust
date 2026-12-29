@@ -550,6 +550,58 @@ pub fn research_preset_skills() -> Vec<InstalledSkill> {
     skills
 }
 
+/// Returns `true` if `skill_id` is a built-in Data Transform preset skill.
+pub fn is_data_transform_preset(skill_id: &str) -> bool {
+    skill_id.starts_with("preset:data-transform-")
+}
+
+/// Returns the default Data Transform preset skill auto-loaded when creating a Data Transform ticket.
+pub fn default_data_transform_skill() -> InstalledSkill {
+    make_preset(
+        "data-transform-dbt-v2-ducklake",
+        "dbt v2.0 + DuckLake Engineering",
+        "dbt v2.0 (Fusion) YAML configs, DuckDB ADBC profiles, DuckLake/Parquet catalogs, CTE layering, and strict schema tests.",
+        "Data",
+        "\
+# dbt v2.0 + DuckLake Engineering Skill
+
+- **Generate Complete dbt v2.0 Configs**: Author valid `dbt_project.yml` (with `flags: { use_catalogs_v2: true }` when using DuckLake/Iceberg catalogs), `profiles.yml` (DuckDB ADBC `type: duckdb`, `path: \":memory:\"`), `catalogs.yml`, `models/sources.yml`, `models/**/schema.yml`, and `freehand-config/policy_gates.toml`.
+- **Staging -> Marts Layering**: Keep `models/staging/` focused on type casting, renaming, deduplication, and source reads (`{{ source(...) }}`); keep `models/marts/` focused on business joins, aggregations, and grain keys (`{{ ref(...) }}`).
+- **Strict Verification**: Always validate with `dbt parse --write-index --no-write-json`, `dbt compile`, and `dbt build --target dev`. Never run `--target prod` without human approval.
+- **Read-Only Raw Data**: Never mutate or delete files inside the configured raw data source directory.",
+    )
+}
+
+/// Returns curated Data Transform preset skills (auto-loaded dbt v2.0 + DuckLake first).
+pub fn data_transform_preset_skills() -> Vec<InstalledSkill> {
+    vec![
+        default_data_transform_skill(),
+        make_preset(
+            "data-transform-sql-quality-tests",
+            "SQL Data Quality & dbt Tests",
+            "Generic tests (unique, not_null, accepted_values, relationships), singular assertions, and grain verification.",
+            "Data",
+            "\
+# SQL Data Quality & dbt Tests Skill
+
+- Define explicit primary/grain key tests (`unique` + `not_null`) on every staging and mart model in `schema.yml`.
+- Encode domain constraints with `accepted_values`, foreign-key integrity with `relationships`, and custom numeric/date invariants as singular tests in `tests/`.
+- Ensure every test passes under `dbt build --target dev` with zero failures.",
+        ),
+        make_preset(
+            "data-transform-incremental-migration",
+            "Incremental & Schema Migration",
+            "Idempotent incremental models (`is_incremental()`, `unique_key`), safe schema evolution, and rollback-ready migrations.",
+            "Data",
+            "\
+# Incremental & Schema Migration Skill
+
+- For incremental models, configure `materialized='incremental'`, explicit `unique_key`, and deterministic `{% if is_incremental() %}` predicates.
+- Preserve backwards compatibility on schema migrations; document any breaking column changes and flag DDL for human review.",
+        ),
+    ]
+}
+
 /// Returns the preset skill library appropriate for the chosen `TaskType` and programming language.
 pub fn preset_skills_for_task(
     task_type: TaskType,
@@ -558,6 +610,7 @@ pub fn preset_skills_for_task(
     match task_type {
         TaskType::Coding => coding_best_practice_presets(language),
         TaskType::Research => research_preset_skills(),
+        TaskType::DataTransform => data_transform_preset_skills(),
         TaskType::General => preset_skills(),
     }
 }
@@ -1003,5 +1056,19 @@ mod tests {
 
         let general_presets = preset_skills_for_task(TaskType::General, Some(ProgrammingLanguage::Rust));
         assert_eq!(general_presets, preset_skills());
+    }
+
+    #[test]
+    fn data_transform_preset_skills_load_cleanly() {
+        let presets = preset_skills_for_task(TaskType::DataTransform, None);
+        assert!(presets.len() >= 3);
+        assert_eq!(presets[0].id, "preset:data-transform-dbt-v2-ducklake");
+        assert!(is_data_transform_preset(&presets[0].id));
+        assert!(presets
+            .iter()
+            .any(|s| s.id == "preset:data-transform-sql-quality-tests"));
+        assert!(presets
+            .iter()
+            .any(|s| s.id == "preset:data-transform-incremental-migration"));
     }
 }
