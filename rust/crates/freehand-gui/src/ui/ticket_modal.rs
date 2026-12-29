@@ -250,6 +250,7 @@ pub struct CreateTicketModalState {
     pub dt_install_notice: Option<String>,
     pub dt_install_error: Option<String>,
     pub dt_auto_install_tools: bool,
+    pub dt_pause_for_config_review: bool,
     pub dt_data_source: Entity<TextInput>,
     pub dt_data_url: Entity<TextInput>,
     pub dt_importing_url: bool,
@@ -481,6 +482,7 @@ impl CreateTicketModalState {
             dt_install_notice: None,
             dt_install_error: None,
             dt_auto_install_tools: true,
+            dt_pause_for_config_review: false,
             dt_data_source,
             dt_data_url,
             dt_importing_url: false,
@@ -677,7 +679,7 @@ pub fn render_create_ticket_modal(
             "Enter an Objective to create ticket"
         })
     } else if ac_text.trim().is_empty() {
-        Some("Enter Acceptance Criteria to create ticket")
+        Some("Fill in Acceptance Criteria (or click ✨ Generate with AI)")
     } else {
         None
     };
@@ -3236,25 +3238,26 @@ fn render_data_transform_setup_card(
         .flex()
         .flex_col()
         .gap_3()
-        // Header + Toolchain Status + Auto-install button
+        // Header Row 1: Title + Toolchain status badges
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
                     div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xfcd34d))
+                        .child("🔄 Data Transformation Setup (dbt v2.0 + DuckDB)"),
+                )
+                .child(
+                    div()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xfcd34d))
-                                .child("🔄 Data Transformation Setup (dbt v2.0 + DuckDB)"),
-                        )
+                        .gap_1p5()
                         .child(
                             div()
                                 .px_1p5()
@@ -3275,61 +3278,100 @@ fn render_data_transform_setup_card(
                                 .text_color(if duckdb_ok { rgb(0x6ee7b7) } else { rgb(0xfcd34d) })
                                 .child(if duckdb_ok { "✓ duckdb" } else { "⚠ duckdb missing" }),
                         ),
+                ),
+        )
+        // Header Row 2: Auto-install + Install button (~420 MB) + Opt-in Config Review Gate
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("dt-install-tools-btn")
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(if installing { rgb(0x475569) } else { rgb(0xd97706) })
+                        .hover(|s| if installing { s } else { s.bg(rgb(0xf59e0b)) })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x020617))
+                        .cursor_pointer()
+                        .child(if installing {
+                            "Installing (~420 MB)…"
+                        } else {
+                            "⬇ Install dbt v2 & DuckDB (~420 MB)"
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.install_data_toolchain_from_modal(cx);
+                            }),
+                        ),
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("dt-auto-install-toggle")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x0f172a))
-                                .border_1()
-                                .border_color(rgb(0x334155))
-                                .text_xs()
-                                .text_color(rgb(0xcbd5e1))
-                                .cursor_pointer()
-                                .child(if modal.dt_auto_install_tools {
-                                    "☑ Auto-install"
-                                } else {
-                                    "☐ Auto-install"
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|app, _, _, cx| {
-                                        cx.stop_propagation();
-                                        app.toggle_dbt_auto_install(cx);
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("dt-install-tools-btn")
-                                .px_2p5()
-                                .py_1()
-                                .rounded_md()
-                                .bg(if installing { rgb(0x475569) } else { rgb(0xd97706) })
-                                .hover(|s| if installing { s } else { s.bg(rgb(0xf59e0b)) })
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x020617))
-                                .cursor_pointer()
-                                .child(if installing {
-                                    "Installing…"
-                                } else {
-                                    "⬇ Install dbt v2 & DuckDB"
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|app, _, _, cx| {
-                                        cx.stop_propagation();
-                                        app.install_data_toolchain_from_modal(cx);
-                                    }),
-                                ),
+                        .id("dt-auto-install-toggle")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x0f172a))
+                        .border_1()
+                        .border_color(rgb(0x334155))
+                        .text_xs()
+                        .text_color(rgb(0xcbd5e1))
+                        .cursor_pointer()
+                        .child(if modal.dt_auto_install_tools {
+                            "☑ Auto-install if missing"
+                        } else {
+                            "☐ Auto-install if missing"
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.toggle_dbt_auto_install(cx);
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("dt-pause-config-review-toggle")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(if modal.dt_pause_for_config_review {
+                            rgba(0xf59e0b22)
+                        } else {
+                            rgb(0x0f172a)
+                        })
+                        .border_1()
+                        .border_color(if modal.dt_pause_for_config_review {
+                            rgb(0xf59e0b)
+                        } else {
+                            rgb(0x334155)
+                        })
+                        .text_xs()
+                        .text_color(if modal.dt_pause_for_config_review {
+                            rgb(0xfcd34d)
+                        } else {
+                            rgb(0xcbd5e1)
+                        })
+                        .cursor_pointer()
+                        .child(if modal.dt_pause_for_config_review {
+                            "☑ Pause for Config Review"
+                        } else {
+                            "☐ Pause for Config Review"
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.toggle_dbt_pause_for_config_review(cx);
+                            }),
                         ),
                 ),
         )

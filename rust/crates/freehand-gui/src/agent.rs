@@ -2518,7 +2518,24 @@ pub async fn generate_ticket_draft(
         req.data_transform.as_ref(),
     ) {
         (TaskType::DataTransform, _, _, Some(dt)) => {
-            format_data_transform_spec_block(&req.workspace_dir, dt)
+            let mut dt_eff = dt.clone();
+            if dt_eff.cached_schemas.is_empty()
+                && crate::data_transform::resolve_duckdb_binary().is_some()
+            {
+                let ws_s = req.workspace_dir.clone();
+                let src_s = dt_eff.data_source.clone();
+                if let Ok(Ok(schemas)) = tokio::task::spawn_blocking(move || {
+                    crate::data_transform::inspect_data_source_schemas(&ws_s, &src_s)
+                })
+                .await
+                {
+                    dt_eff.cached_schemas = schemas;
+                }
+            }
+            format!(
+                "{}\nIMPORTANT: Only reference columns that actually exist in the Inspected Source Schemas above — do NOT invent columns.",
+                format_data_transform_spec_block(&req.workspace_dir, &dt_eff)
+            )
         }
         (TaskType::Research, _, Some(r), _) => {
             let summary = crate::research::scan_source_docs_summary(
@@ -3669,17 +3686,31 @@ fn format_data_transform_spec_block(
         dt.extra_constraints.trim().to_string()
     };
 
+    let abs_source = crate::data_transform::resolve_workspace_path(workspace_dir, &dt.data_source);
+    let abs_project =
+        crate::data_transform::resolve_workspace_path(workspace_dir, &dt.dbt_project_dir);
+    let abs_lake =
+        crate::data_transform::resolve_workspace_path(workspace_dir, &dt.output_lake_dir);
+    let abs_meta =
+        crate::data_transform::resolve_workspace_path(workspace_dir, &dt.catalog_metadata_or_uri);
+    let locked_note = if dt.human_edited_files.is_empty() {
+        "None".to_string()
+    } else {
+        dt.human_edited_files.join(", ")
+    };
+
     format!(
         "Task Type: Data Transformation (dbt v2.0 Fusion + DuckDB + {})\n\
-         Data Source (READ-ONLY): `{}`\n\
+         Workspace Root: `{}`\n\
+         Data Source (READ-ONLY): `{}` (absolute: `{}`)\n\
          Discovered Source Files / URIs: {source_files}\n\
          dbt Project Name: `{}`\n\
          dbt Profile Name: `{}`\n\
-         dbt Project Folder: `{}`\n\
+         dbt Project Folder: `{}` (absolute: `{}`)\n\
          Catalog Backend: {} (`{}`)\n\
          Catalog Name: `{}`\n\
-         Output Lake / Warehouse Path: `{}`\n\
-         Catalog Metadata / REST URI: `{}`\n\
+         Output Lake / Warehouse Path: `{}` (absolute: `{}`)\n\
+         Catalog Metadata / REST URI: `{}` (absolute: `{}`)\n\
          Task Kind: {}\n\
          Target Models: {target_models}\n\
          Layer: {}\n\
@@ -3688,17 +3719,23 @@ fn format_data_transform_spec_block(
          Target Environment: `{}`{}\n\
          Required Data Quality Tests: {required_tests}\n\
          Extra Constraints / Custom Rules: {extra}\n\
+         Human-Edited Locked Files (DO NOT OVERWRITE): {locked_note}\n\
          Inspected Source Schemas (DuckDB):\n{schemas_block}",
         dt.catalog_backend.label(),
+        workspace_dir.display(),
         dt.data_source,
+        abs_source.display(),
         dt.project_name,
         dt.profile_name,
         dt.dbt_project_dir,
+        abs_project.display(),
         dt.catalog_backend.label(),
         dt.catalog_backend.dbt_catalog_type(),
         dt.catalog_name,
         dt.output_lake_dir,
+        abs_lake.display(),
         dt.catalog_metadata_or_uri,
+        abs_meta.display(),
         dt.task_kind.label(),
         dt.layer.label(),
         dt.materialization.label(),
@@ -3800,24 +3837,25 @@ async fn run_data_transform_execution_agent(
             status
         }
         Err(err) => {
+            let clean_err = crate::data_transform::strip_ansi_codes(&err);
             let _ = store.append_trace(
                 &ticket_id,
                 Some(&run_id),
                 0,
                 TraceKind::Error,
                 "dbt v2.0 / DuckDB toolchain unavailable",
-                err.clone(),
+                clean_err.clone(),
             );
             let _ = store.complete_agent_run(
                 &ticket_id,
                 &run_id,
                 RunOutcome {
                     target_column: Column::Blocked,
-                    blocked_reason: Some(format!("Data toolchain installation failed: {err}")),
+                    blocked_reason: Some(format!("Data toolchain installation failed: {clean_err}")),
                     increment_rejections: false,
                     reset_rejections: false,
                     summary_title: "Blocked: dbt v2.0 / DuckDB missing".into(),
-                    summary_detail: err,
+                    summary_detail: clean_err,
                 },
             );
             return;
@@ -3898,31 +3936,40 @@ async fn run_data_transform_execution_agent(
         format!("Existing dbt files (preserve user manual edits where relevant): {names}")
     };
 
+    let abs_lake = crate::data_transform::resolve_workspace_path(&ws, &dt_cfg.output_lake_dir);
     let spec_block = format_data_transform_spec_block(&ws, &dt_cfg);
     let instructions = format!(
         "{base_prompt}\n\n\
          You are an AUTONOMOUS DATA TRANSFORMATION ENGINEER working with native dbt v2.0 (Fusion) and DuckDB.\n\
          Toolchain verified: dbt={} | duckdb={}.\n\
-         Your job is to generate ALL required dbt v2.0 project configuration, YAML, policy, and SQL model files directly from the user's specification below:\n\
-         - `{}/dbt_project.yml` (include `flags: {{ use_catalogs_v2: true }}` when using DuckLake or Iceberg REST)\n\
-         - `{}/profiles.yml` (DuckDB ADBC `type: duckdb`, `path: \":memory:\"`, `outputs: {{ dev: ..., prod: ... }}`)\n\
-         - `{}/catalogs.yml` (matching the chosen Catalog Backend, Catalog Name, Output Lake Path, and Metadata/REST URI)\n\
-         - `{}/models/sources.yml` (pointing to the read-only raw data source files)\n\
-         - `{}/models/staging/*.sql` and/or `{}/models/marts/*.sql` (clean CTEs, `{{{{ source(...) }}}}`, `{{{{ ref(...) }}}}`)\n\
+         Your job is to generate ALL required dbt v2.0 project configuration, YAML, policy, and SQL model files directly from the user's specification:\n\
+         - `{}/dbt_project.yml` (include `flags: {{ use_catalogs_v2: true }}` when using DuckLake or Iceberg REST; configure mart post-hooks to persist Parquet to `{}` so output data is durable and queryable)\n\
+         - `{}/profiles.yml` (DuckDB ADBC `type: duckdb`, `outputs: {{ dev: ..., prod: ... }}`)\n\
+         - `{}/catalogs.yml` (use workspace-anchored absolute paths or `../` relative to `{}` so lake files NEVER drift inside `{}`!)\n\
+         - `{}/models/staging/_sources.yml` (CRITICAL dbt v2.0 syntax: NEVER put file paths in `identifier:`; ALWAYS use `config: {{ external_location: \"<abs_or_rel_path>\" }}`, and NEVER use dbt v1 top-level `meta:` — nest under `config: {{ meta: ... }}`)\n\
+         - `{}/models/staging/*.sql` and/or `{}/models/marts/*.sql` (clean CTEs, `{{{{ source(...) }}}}`, `{{{{ ref(...) }}}}`, and `mkdir -p {}` + `post_hook: \"COPY {{{{ this }}}} TO '{}/{{{{ this.name }}}}.parquet' (FORMAT PARQUET)\"` on marts so materialized Parquet files exist in `{}`)\n\
          - `{}/models/**/schema.yml` (with all requested data quality tests: unique, not_null, accepted_values, relationships, etc.)\n\
          - `freehand-config/policy_gates.toml` (documenting read-only raw mount, writable lake/dbt dirs, and prod approval gate)\n\
-         RULES:\n\
+         RULES & LOOP GUARDRAILS:\n\
          1. NEVER modify or delete files inside the read-only raw data source (`{}`).\n\
-         2. NEVER execute `dbt build --target prod` (always validate with `--target dev`; prod runs after Human Review approval).\n\
-         3. After generating/editing files, verify with `dbt parse --write-index --no-write-json`, `dbt compile`, and `dbt build --target dev`.",
+         2. NEVER overwrite any file listed under `Human-Edited Locked Files`.\n\
+         3. NEVER execute `dbt build --target prod` (always validate with `--target dev`; prod runs after Human Review approval).\n\
+         4. NEVER run `strings`, `objdump`, `nm`, or binary inspection on `dbt` or `duckdb` — fix errors directly in YAML/SQL using the exact dbt error message.\n\
+         5. On iteration 2+, do NOT re-discover the workspace from scratch; go straight to fixing the exact dbt error shown in Previous Error Feedback.",
         toolchain.dbt_version.as_deref().unwrap_or("dbt v2.0"),
         toolchain.duckdb_version.as_deref().unwrap_or("duckdb"),
         dt_cfg.dbt_project_dir,
+        abs_lake.display(),
         dt_cfg.dbt_project_dir,
         dt_cfg.dbt_project_dir,
         dt_cfg.dbt_project_dir,
         dt_cfg.dbt_project_dir,
         dt_cfg.dbt_project_dir,
+        dt_cfg.dbt_project_dir,
+        dt_cfg.dbt_project_dir,
+        abs_lake.display(),
+        abs_lake.display(),
+        dt_cfg.output_lake_dir,
         dt_cfg.dbt_project_dir,
         dt_cfg.data_source
     );
@@ -4053,6 +4100,61 @@ async fn run_data_transform_execution_agent(
             }
         }
 
+        // Snapshot generated dbt files for in-app Diff view against human edits.
+        let mut agent_snaps = BTreeMap::new();
+        for f in crate::data_transform::list_dbt_workspace_files(&ws, &dt_cfg) {
+            if let Ok(text) = std::fs::read_to_string(ws.join(&f.rel_path)) {
+                agent_snaps.insert(f.rel_path, text);
+            }
+        }
+        if !agent_snaps.is_empty() {
+            let _ = store.set_data_transform_agent_snapshots(&ticket_id, &run_id, agent_snaps);
+        }
+
+        // Opt-in Pre-Execution Config Review Gate: pause after generation & `dbt parse` before first `dbt build`.
+        if dt_cfg.pause_for_config_review && iteration == 1 && dt_cfg.human_edited_files.is_empty() {
+            let _ = store.set_active_stage_with_detail(
+                &ticket_id,
+                &run_id,
+                RunStage::Compiling,
+                Some("Running `dbt parse` for Pre-Execution Config Review…".into()),
+            );
+            let ws_parse = ws.clone();
+            let cfg_parse = dt_cfg.clone();
+            let parse_res = tokio::task::spawn_blocking(move || {
+                crate::data_transform::run_dbt_parse_only(&ws_parse, &cfg_parse)
+            })
+            .await
+            .unwrap_or_else(|e| crate::data_transform::DbtPipelineResult {
+                error: Some(format!("dbt parse task panicked: {e}")),
+                ..Default::default()
+            });
+            let _ = store.set_data_transform_metrics(&ticket_id, &run_id, parse_res.metrics.clone());
+            let after_snap = snapshot_workspace_files(&ws);
+            let artifacts =
+                collect_workspace_artifacts(&ws, before_head.as_deref(), &before_snap, &after_snap);
+            let _ = store.set_artifacts(&ticket_id, &run_id, artifacts);
+
+            let summary = format!(
+                "Paused for Config Review before first `dbt build` (dbt parse: {}). Review/edit generated dbt YAML & SQL below, then click `▶ Save & Rerun dbt Build`.",
+                if parse_res.metrics.parse_passed { "PASS" } else { "FAIL" }
+            );
+            let _ = store.set_completion_summary(&ticket_id, &run_id, summary.clone());
+            let _ = store.complete_agent_run(
+                &ticket_id,
+                &run_id,
+                RunOutcome {
+                    target_column: Column::HumanReview,
+                    blocked_reason: None,
+                    increment_rejections: false,
+                    reset_rejections: false,
+                    summary_title: "Paused for Config Review -> Human Review".into(),
+                    summary_detail: summary,
+                },
+            );
+            return;
+        }
+
         // --- PHASE 3: PROGRAMMATIC DBT PARSE -> COMPILE -> BUILD (--target dev) ---
         let _ = store.set_active_stage_with_detail(
             &ticket_id,
@@ -4127,11 +4229,25 @@ async fn run_data_transform_execution_agent(
             return;
         }
 
-        // Failed dbt parse/compile/build: feed exact diagnostics back into next iteration.
+        // Failed dbt parse/compile/build: feed exact ANSI-stripped error lines + targeted hint back.
+        let concise_err = pipe_res
+            .metrics
+            .inline_error_summary
+            .clone()
+            .unwrap_or_else(|| crate::data_transform::extract_dbt_error_summary(&pipe_res.combined_log));
+        let lower_err = concise_err.to_ascii_lowercase();
+        let targeted_hint = if lower_err.contains("no files found") {
+            "\nHINT: Do NOT put file paths in `identifier:` in `_sources.yml`. Use `config: { external_location: \"<abs_or_rel_path>\" }` instead."
+        } else if lower_err.contains("unusedconfigkey") || lower_err.contains("meta") {
+            "\nHINT: In dbt v2.0 Fusion, nest `meta:` or `external_location:` inside `config:`."
+        } else {
+            ""
+        };
         last_error_feedback = format!(
-            "dbt pipeline failed ({}). Exact output:\n{}",
+            "dbt pipeline failed ({}). Key error lines:\n{}{targeted_hint}\n\nFull output excerpt:\n{}",
             pipe_res.error.as_deref().unwrap_or("check errors"),
-            truncate_utf8(&pipe_res.combined_log, 3000)
+            concise_err,
+            truncate_utf8(&pipe_res.combined_log, 2200)
         );
         let _ = store.set_latest_gap(&ticket_id, &run_id, last_error_feedback.clone());
     }
@@ -4416,7 +4532,13 @@ pub async fn run_data_transform_direct_rerun(
         .map_err(|e| e.to_string())?;
 
     if let Some(err) = pipe_res.error {
-        Err(err)
+        let detail = pipe_res
+            .metrics
+            .inline_error_summary
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{err}\n{s}"))
+            .unwrap_or(err);
+        Err(detail)
     } else {
         Ok(pipe_res.metrics)
     }

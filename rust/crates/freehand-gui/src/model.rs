@@ -1589,21 +1589,98 @@ impl BoardStore {
                 title: trace_title,
                 detail: trace_detail,
             });
-            if promote_to_done && passed && ticket.column != Column::Done {
-                ticket.column = Column::Done;
-                ticket.completed_at_ms = Some(ts);
-                ticket.trace.push(TraceEntry {
-                    timestamp_ms: ts,
-                    iteration: iter,
-                    kind: TraceKind::StatusChange,
-                    title: "Promoted to Done after dbt prod build".into(),
-                    detail: "Approved and verified dbt build --target prod passed.".into(),
-                });
+            if passed {
+                ticket.blocked_reason = None;
+                ticket.latest_gap_analysis = None;
+                if promote_to_done && ticket.column != Column::Done {
+                    ticket.column = Column::Done;
+                    ticket.completed_at_ms = Some(ts);
+                    ticket.trace.push(TraceEntry {
+                        timestamp_ms: ts,
+                        iteration: iter,
+                        kind: TraceKind::StatusChange,
+                        title: "Promoted to Done after dbt prod build".into(),
+                        detail: "Approved and verified dbt build --target prod passed.".into(),
+                    });
+                } else if matches!(ticket.column, Column::Blocked | Column::ToDo) {
+                    ticket.column = Column::HumanReview;
+                    ticket.trace.push(TraceEntry {
+                        timestamp_ms: ts,
+                        iteration: iter,
+                        kind: TraceKind::StatusChange,
+                        title: "Manual dbt rerun passed -> Human Review".into(),
+                        detail: "Cleared blocked state after direct dbt parse/compile/build passed."
+                            .into(),
+                    });
+                }
             }
             ticket.updated_at_ms = ts;
             self.persist_state_locked(&guard)?;
             drop(guard);
             self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn record_human_edited_dbt_file(&self, ticket_id: &str, rel_path: &str) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if let Some(dt) = ticket.data_transform.as_mut() {
+                if !dt.human_edited_files.iter().any(|p| p == rel_path) {
+                    dt.human_edited_files.push(rel_path.to_string());
+                    ticket.updated_at_ms = ts;
+                    self.persist_state_locked(&guard)?;
+                    drop(guard);
+                    self.bump();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn toggle_human_edited_file_lock(&self, ticket_id: &str, rel_path: &str) -> Result<bool> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        let mut now_locked = false;
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if let Some(dt) = ticket.data_transform.as_mut() {
+                if let Some(pos) = dt.human_edited_files.iter().position(|p| p == rel_path) {
+                    dt.human_edited_files.remove(pos);
+                    now_locked = false;
+                } else {
+                    dt.human_edited_files.push(rel_path.to_string());
+                    now_locked = true;
+                }
+                ticket.updated_at_ms = ts;
+                self.persist_state_locked(&guard)?;
+                drop(guard);
+                self.bump();
+            }
+        }
+        Ok(now_locked)
+    }
+
+    pub fn set_data_transform_agent_snapshots(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        snapshots: std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let ts = now_ms();
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(ticket) = guard.tickets.iter_mut().find(|t| t.id == ticket_id) {
+            if ticket.active_run_id.as_deref() != Some(run_id) {
+                return Ok(());
+            }
+            if let Some(dt) = ticket.data_transform.as_mut() {
+                dt.agent_file_snapshots = snapshots;
+                ticket.last_heartbeat_ms = Some(ts);
+                ticket.updated_at_ms = ts;
+                self.persist_state_locked(&guard)?;
+                drop(guard);
+                self.bump();
+            }
         }
         Ok(())
     }

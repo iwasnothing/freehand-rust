@@ -374,6 +374,13 @@ impl KanbanApp {
         }
     }
 
+    pub fn toggle_dbt_pause_for_config_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.dt_pause_for_config_review = !modal.dt_pause_for_config_review;
+            cx.notify();
+        }
+    }
+
     pub fn install_data_toolchain_from_modal(&mut self, cx: &mut Context<Self>) {
         let Some(modal) = self.create_modal.as_mut() else {
             return;
@@ -1182,6 +1189,9 @@ impl KanbanApp {
             required_tests: modal.dt_required_tests.clone(),
             extra_constraints: modal.dt_extra_constraints.read(cx).text().trim().to_string(),
             auto_install_tools: modal.dt_auto_install_tools,
+            pause_for_config_review: modal.dt_pause_for_config_review,
+            human_edited_files: Vec::new(),
+            agent_file_snapshots: std::collections::BTreeMap::new(),
             cached_schemas: modal.dt_cached_schemas.clone(),
         }))
     }
@@ -1835,9 +1845,11 @@ impl KanbanApp {
         match save_workspace_file_safe(&ticket.workspace_dir, &dt_cfg, &rel_path, &content) {
             Ok(()) => {
                 panel.file_editor_original = content;
-                panel.file_editor_notice = Some(format!("✓ Saved `{rel_path}`."));
+                panel.file_editor_notice =
+                    Some(format!("✓ Saved & 🔒 locked `{rel_path}` against silent agent overwrite."));
                 panel.file_editor_error = None;
-                cx.notify();
+                let _ = self.store.record_human_edited_dbt_file(&ticket_id, &rel_path);
+                self.refresh(cx);
                 true
             }
             Err(err) => {
@@ -1846,6 +1858,31 @@ impl KanbanApp {
                 cx.notify();
                 false
             }
+        }
+    }
+
+    pub fn toggle_detail_file_diff(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail_panel.as_mut() {
+            panel.file_editor_show_diff = !panel.file_editor_show_diff;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_human_file_lock(
+        &mut self,
+        ticket_id: String,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(now_locked) = self.store.toggle_human_edited_file_lock(&ticket_id, &rel_path) {
+            if let Some(panel) = self.detail_panel.as_mut() {
+                panel.file_editor_notice = Some(if now_locked {
+                    format!("🔒 Locked `{rel_path}` — agent reruns will not overwrite it.")
+                } else {
+                    format!("🔓 Unlocked `{rel_path}` — agent reruns may modify it.")
+                });
+            }
+            self.refresh(cx);
         }
     }
 

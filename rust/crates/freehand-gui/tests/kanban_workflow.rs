@@ -2391,10 +2391,20 @@ esac
 "#;
             let duckdb_script = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
-  echo "v1.2.1-test"
+  echo "v2.0.1-test"
   exit 0
 fi
-echo '[{"column_name":"order_id","column_type":"BIGINT","null":"NO"},{"column_name":"order_date","column_type":"DATE","null":"NO"},{"column_name":"amount","column_type":"DOUBLE","null":"YES"}]'
+case "$*" in
+  *"COUNT(*)"*)
+    echo '[{"cnt":17}]'
+    ;;
+  *"LIMIT 5"*)
+    echo '[{"order_date":"2026-12-01","total_revenue":4537.49}]'
+    ;;
+  *)
+    echo '[{"column_name":"order_id","column_type":"BIGINT","null":"NO"},{"column_name":"order_date","column_type":"DATE","null":"NO"},{"column_name":"amount","column_type":"DOUBLE","null":"YES"}]'
+    ;;
+esac
 exit 0
 "#;
             let dbt_path = bin_dir.join("dbt");
@@ -2600,12 +2610,21 @@ echo "GENERATED_ALL_DBT_FILES"
         )
         .unwrap();
 
+        // Put ticket into Blocked state (simulating exhausted agent iterations) before human fix
+        store.move_ticket_manual(&ticket.id, Column::Blocked).unwrap();
+
         let err = run_data_transform_direct_rerun(store.clone(), ticket.id.clone(), false).await;
         assert!(err.is_err(), "expected failing dbt build after FAIL_TEST edit");
         let after_fail = store.get_ticket(&ticket.id).unwrap();
         assert!(!after_fail.latest_data_transform_metrics.as_ref().unwrap().all_checks_passed());
+        assert!(after_fail
+            .latest_data_transform_metrics
+            .as_ref()
+            .unwrap()
+            .inline_error_summary
+            .is_some());
 
-        // 2. User fixes schema.yml and reruns dbt build directly (no LLM calls)
+        // 2. User fixes schema.yml, locks it, and reruns dbt build directly (no LLM calls)
         save_workspace_file_safe(
             &ws,
             &dt_cfg,
@@ -2613,17 +2632,97 @@ echo "GENERATED_ALL_DBT_FILES"
             "version: 2\nmodels:\n  - name: daily_revenue\n",
         )
         .unwrap();
+        store
+            .record_human_edited_dbt_file(&ticket.id, "dbt_project/models/marts/schema.yml")
+            .unwrap();
 
         let ok = run_data_transform_direct_rerun(store.clone(), ticket.id.clone(), false)
             .await
             .expect("fixed schema.yml should pass direct dbt rerun");
         assert!(ok.all_checks_passed());
+        assert_eq!(ok.model_previews.len(), 1);
+        assert_eq!(ok.model_previews[0].row_count, 17);
+
         let after_pass = store.get_ticket(&ticket.id).unwrap();
+        assert_eq!(
+            after_pass.column,
+            Column::HumanReview,
+            "passing manual dbt rerun on Blocked ticket must promote to HumanReview"
+        );
+        assert!(after_pass.blocked_reason.is_none());
+        assert!(after_pass
+            .data_transform
+            .as_ref()
+            .unwrap()
+            .human_edited_files
+            .contains(&"dbt_project/models/marts/schema.yml".to_string()));
         assert!(after_pass.latest_data_transform_metrics.unwrap().all_checks_passed());
         assert!(after_pass
             .trace
             .iter()
             .any(|t| t.title.contains("Manual dbt rerun")));
+    }
+
+    #[tokio::test]
+    async fn data_transform_opt_in_config_review_gate_pauses_before_first_build() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let fake_bin = tmp.path().join("fake-bin");
+        std::fs::create_dir_all(ws.join("data/raw")).unwrap();
+        std::fs::write(
+            ws.join("data/raw/orders.csv"),
+            "order_id,order_date,amount\n1,2026-12-01,99.0\n",
+        )
+        .unwrap();
+
+        let _guard = FakeToolchainGuard::install_in(&fake_bin);
+        let store = BoardStore::open(&home).unwrap();
+        let dt_cfg = DataTransformTicketConfig {
+            pause_for_config_review: true,
+            ..Default::default()
+        };
+
+        let ticket = store
+            .create_ticket_with_data_transform(
+                NewTicketInput {
+                    objective: "Pause for YAML config review before first dbt build".into(),
+                    description: "Generate dbt configs and pause in Human Review.".into(),
+                    acceptance_criteria: "- Pauses after dbt parse before dbt build".into(),
+                    workspace_dir: ws.clone(),
+                },
+                dt_cfg,
+                Vec::new(),
+            )
+            .unwrap();
+
+        let llm = ScriptedLlm::new(vec![
+            bash_call_response("call_gen", bash_gen_all_dbt_files_cmd()),
+            text_response("Generated dbt configs for pre-execution Config Review."),
+        ]);
+
+        let (sm, handle) = ScrumMaster::new(store.clone(), llm);
+        let sm_task = tokio::spawn(sm.with_scan_interval(Duration::from_millis(25)).run_loop());
+        wait_for_column(&store, &ticket.id, Column::HumanReview, Duration::from_secs(10)).await;
+        handle.shutdown();
+        let _ = sm_task.await;
+
+        let paused = store.get_ticket(&ticket.id).unwrap();
+        let metrics = paused.latest_data_transform_metrics.as_ref().unwrap();
+        assert!(metrics.parse_passed);
+        assert!(
+            !metrics.build_passed,
+            "opt-in Config Review gate must pause before running dbt build"
+        );
+        assert!(
+            !paused
+                .data_transform
+                .as_ref()
+                .unwrap()
+                .agent_file_snapshots
+                .is_empty(),
+            "agent file snapshots must be captured for in-app Diff view"
+        );
     }
 
     #[tokio::test]

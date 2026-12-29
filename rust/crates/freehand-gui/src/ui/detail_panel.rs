@@ -133,6 +133,7 @@ pub struct DetailPanelState {
     pub file_editor_original: String,
     pub file_editor_notice: Option<String>,
     pub file_editor_error: Option<String>,
+    pub file_editor_show_diff: bool,
     pub dbt_rerun_busy: bool,
     pub expanded_skill_id: Option<String>,
     pub expanded_traces: HashSet<usize>,
@@ -208,6 +209,7 @@ impl DetailPanelState {
             file_editor_original: String::new(),
             file_editor_notice: None,
             file_editor_error: None,
+            file_editor_show_diff: false,
             dbt_rerun_busy: false,
             expanded_skill_id: None,
             expanded_traces: HashSet::new(),
@@ -3206,6 +3208,34 @@ fn render_data_transform_workbench(
                                 )),
                         )
                     })
+                    .when_some(m.output_persistence_warning.clone(), |box_d, warn| {
+                        box_d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgba(0xf59e0b22))
+                                .border_1()
+                                .border_color(rgba(0xf59e0b66))
+                                .text_xs()
+                                .text_color(rgb(0xfde68a))
+                                .child(format!("⚠ Persistence Warning: {warn}")),
+                        )
+                    })
+                    .when_some(m.inline_error_summary.clone(), |box_d, err_lines| {
+                        box_d.child(
+                            div()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_sm()
+                                .bg(rgba(0xef444422))
+                                .border_1()
+                                .border_color(rgba(0xef444466))
+                                .text_xs()
+                                .text_color(rgb(0xfca5a5))
+                                .child(format!("dbt Error Details:\n{err_lines}")),
+                        )
+                    })
                     .when_some(m.audit_log_ref.clone(), |box_d, audit_ref| {
                         box_d.child(
                             div()
@@ -3216,6 +3246,70 @@ fn render_data_transform_workbench(
                     }),
             )
         })
+        // Data Output Preview (row counts + sample rows from materialized Parquet)
+        .when_some(
+            metrics.filter(|m| !m.model_previews.is_empty()),
+            |card, m| {
+                card.child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(rgb(0x0f172a))
+                        .border_1()
+                        .border_color(rgba(0x10b98155))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x6ee7b7))
+                                .child(format!(
+                                    "📊 Data Output Preview ({} materialized model(s))",
+                                    m.model_previews.len()
+                                )),
+                        )
+                        .children(m.model_previews.iter().map(|mp| {
+                            let header = mp.columns.join(" | ");
+                            div()
+                                .p_2()
+                                .rounded_sm()
+                                .bg(rgb(0x020617))
+                                .border_1()
+                                .border_color(rgb(0x1e293b))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf8fafc))
+                                        .child(format!(
+                                            "{} — {} rows ({})",
+                                            mp.model_name, mp.row_count, mp.source_path
+                                        )),
+                                )
+                                .when(!header.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x7dd3fc))
+                                            .child(header),
+                                    )
+                                })
+                                .children(mp.sample_rows.iter().map(|r| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child(r.join(" | "))
+                                }))
+                        })),
+                )
+            },
+        )
         // File Browser: Config & Policy, YAML Sources & Tests, SQL Models
         .child(
             div()
@@ -3245,6 +3339,7 @@ fn render_data_transform_workbench(
                         "Config & Policy",
                         &config_files,
                         panel.editing_file_rel_path.as_deref(),
+                        &dt_cfg.human_edited_files,
                         &ws_for_files,
                         0xf59e0b,
                         cx,
@@ -3255,6 +3350,7 @@ fn render_data_transform_workbench(
                         "YAML Sources & Tests",
                         &yaml_files,
                         panel.editing_file_rel_path.as_deref(),
+                        &dt_cfg.human_edited_files,
                         &ws_for_files,
                         0xa855f7,
                         cx,
@@ -3265,14 +3361,31 @@ fn render_data_transform_workbench(
                         "SQL Models",
                         &sql_files,
                         panel.editing_file_rel_path.as_deref(),
+                        &dt_cfg.human_edited_files,
                         &ws_for_files,
                         0x38bdf8,
                         cx,
                     ))
                 }),
         )
-        // In-App Editable File Editor
+        // In-App Editable File Editor (with YAML Lint, Diff vs Agent, and Human-Edited Lock)
         .when_some(panel.editing_file_rel_path.clone(), |card, rel_path| {
+            let current_text = panel.file_editor_input.read(cx).text();
+            let lint_issues = crate::data_transform::lint_dbt_file(&rel_path, &current_text);
+            let is_locked = dt_cfg.human_edited_files.iter().any(|p| p == &rel_path);
+            let agent_baseline = dt_cfg.agent_file_snapshots.get(&rel_path).cloned();
+            let show_diff = panel.file_editor_show_diff;
+            let tid_lock = ticket.id.clone();
+            let rel_lock = rel_path.clone();
+            let diff_lines = if show_diff {
+                agent_baseline
+                    .as_deref()
+                    .map(|orig| crate::data_transform::compute_simple_diff(orig, &current_text))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
             card.child(
                 div()
                     .p_3()
@@ -3322,6 +3435,28 @@ fn render_data_transform_workbench(
                                     .items_center()
                                     .gap_1p5()
                                     .child(action_btn(
+                                        "dt-editor-lock-btn",
+                                        if is_locked { "🔒 Locked" } else { "🔓 Unlock" },
+                                        if is_locked { 0xb45309 } else { 0x334155 },
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.toggle_human_file_lock(
+                                                tid_lock.clone(),
+                                                rel_lock.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .when(agent_baseline.is_some(), |r| {
+                                        r.child(action_btn(
+                                            "dt-editor-diff-btn",
+                                            if show_diff { "✎ Edit" } else { "± Diff" },
+                                            0x334155,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.toggle_detail_file_diff(cx);
+                                            }),
+                                        ))
+                                    })
+                                    .child(action_btn(
                                         "dt-editor-save-btn",
                                         "💾 Save",
                                         0x0284c7,
@@ -3366,14 +3501,84 @@ fn render_data_transform_workbench(
                                     )),
                             ),
                     )
-                    .child(panel.file_editor_input.clone()),
+                    .when(show_diff && agent_baseline.is_some(), |ed| {
+                        ed.child(
+                            div()
+                                .p_2()
+                                .rounded_sm()
+                                .bg(rgb(0x020617))
+                                .border_1()
+                                .border_color(rgb(0x1e293b))
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .children(diff_lines.into_iter().take(120).map(|(sig, line)| {
+                                    let (bg, fg) = match sig {
+                                        '+' => (rgba(0x10b98122), rgb(0x6ee7b7)),
+                                        '-' => (rgba(0xef444422), rgb(0xfca5a5)),
+                                        _ => (rgba(0x00000000), rgb(0x94a3b8)),
+                                    };
+                                    div()
+                                        .px_1()
+                                        .bg(bg)
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(format!("{sig} {line}"))
+                                })),
+                        )
+                    })
+                    .when(!show_diff || agent_baseline.is_none(), |ed| {
+                        ed.child(
+                            div()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .child(panel.file_editor_input.clone()),
+                        )
+                    })
+                    .when(!lint_issues.is_empty(), |ed| {
+                        ed.child(
+                            div()
+                                .p_2()
+                                .rounded_sm()
+                                .bg(rgba(0xf59e0b18))
+                                .border_1()
+                                .border_color(rgba(0xf59e0b55))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(lint_issues.into_iter().take(6).map(|issue| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(if issue.is_error {
+                                            rgb(0xfca5a5)
+                                        } else {
+                                            rgb(0xfde68a)
+                                        })
+                                        .child(format!(
+                                            "{} Line {}: {}",
+                                            if issue.is_error { "✗" } else { "⚠" },
+                                            issue.line,
+                                            issue.message
+                                        ))
+                                })),
+                        )
+                    }),
             )
         })
         .when_some(panel.file_editor_notice.clone(), |d, note| {
             d.child(div().text_xs().text_color(rgb(0x6ee7b7)).child(note))
         })
         .when_some(panel.file_editor_error.clone(), |d, err| {
-            d.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err))
+            d.child(
+                div()
+                    .p_2()
+                    .rounded_sm()
+                    .bg(rgba(0xef44441a))
+                    .border_1()
+                    .border_color(rgba(0xef444455))
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .child(err),
+            )
         })
 }
 
@@ -3381,6 +3586,7 @@ fn render_dbt_file_chip_group(
     title: &'static str,
     files: &[crate::data_transform::DbtProjectFile],
     active_rel_path: Option<&str>,
+    human_edited_files: &[String],
     workspace_dir: &std::path::Path,
     accent_hex: u32,
     cx: &mut Context<KanbanApp>,
@@ -3398,8 +3604,14 @@ fn render_dbt_file_chip_group(
                 .gap_1p5()
                 .children(files.iter().enumerate().map(|(ix, file)| {
                     let is_open = active_rel_path == Some(file.rel_path.as_str());
+                    let is_locked = human_edited_files.iter().any(|p| p == &file.rel_path);
                     let rel = file.rel_path.clone();
                     let ws_click = ws.clone();
+                    let label = if is_locked {
+                        format!("🔒 {}", file.display_name)
+                    } else {
+                        file.display_name.clone()
+                    };
                     div()
                         .id(gpui::SharedString::from(format!("dbt-file-{title}-{ix}")))
                         .px_2()
@@ -3409,6 +3621,8 @@ fn render_dbt_file_chip_group(
                         .border_1()
                         .border_color(if is_open {
                             rgb(accent_hex)
+                        } else if is_locked {
+                            rgba(0xf59e0b88)
                         } else {
                             rgb(0x334155)
                         })
@@ -3420,7 +3634,7 @@ fn render_dbt_file_chip_group(
                             rgb(0xcbd5e1)
                         })
                         .cursor_pointer()
-                        .child(file.display_name.clone())
+                        .child(label)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |app, _, _, cx| {

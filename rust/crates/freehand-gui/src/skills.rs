@@ -565,10 +565,10 @@ pub fn default_data_transform_skill() -> InstalledSkill {
         "\
 # dbt v2.0 + DuckLake Engineering Skill
 
-- **Generate Complete dbt v2.0 Configs**: Author valid `dbt_project.yml` (with `flags: { use_catalogs_v2: true }` when using DuckLake/Iceberg catalogs), `profiles.yml` (DuckDB ADBC `type: duckdb`, `path: \":memory:\"`), `catalogs.yml`, `models/sources.yml`, `models/**/schema.yml`, and `freehand-config/policy_gates.toml`.
-- **Staging -> Marts Layering**: Keep `models/staging/` focused on type casting, renaming, deduplication, and source reads (`{{ source(...) }}`); keep `models/marts/` focused on business joins, aggregations, and grain keys (`{{ ref(...) }}`).
-- **Strict Verification**: Always validate with `dbt parse --write-index --no-write-json`, `dbt compile`, and `dbt build --target dev`. Never run `--target prod` without human approval.
-- **Read-Only Raw Data**: Never mutate or delete files inside the configured raw data source directory.",
+- **dbt v2.0 Source Declarations**: In `models/staging/_sources.yml`, NEVER put file paths in `identifier:` (dbt quotes identifiers as SQL table names). Use `config: { external_location: \"<abs_or_relative_path>\" }` (e.g. `external_location: \"../data/raw/{name}.csv\"` or absolute path) and NEVER use dbt v1 top-level `meta:` (always nest under `config: { meta: ... }`).
+- **Workspace-Anchored Lake & Persistent Output**: Remember `dbt` runs with CWD inside `dbt_project_dir`, so relative paths like `data/lake` resolve inside `dbt_project/data/lake`! Always use `../<output_lake_dir>` or the absolute lake path so Parquet files land in `<workspace>/<output_lake_dir>`. Persist mart outputs to Parquet (via DuckLake `+catalog_name` or a mart `post_hook: \"COPY {{ this }} TO '<abs_lake_dir>/{{ this.name }}.parquet' (FORMAT PARQUET)\"` after creating the output directory) so built data is durable and previewable.
+- **Staging -> Marts Layering**: Keep `models/staging/` as views/tables focused on casting, renaming, deduplication, and `{{ source(...) }}`; keep `models/marts/` focused on business joins, aggregations, and grain keys using `{{ ref(...) }}`.
+- **Strict Verification & Read-Only Raw Data**: Always validate with `dbt parse --write-index --no-write-json`, `dbt compile`, and `dbt build --target dev`. Never mutate raw data or run `--target prod` without human approval.",
     )
 }
 

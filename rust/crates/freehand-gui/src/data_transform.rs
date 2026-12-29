@@ -200,6 +200,12 @@ pub struct DataTransformTicketConfig {
     pub extra_constraints: String,
     /// Automatically install official `dbt v2.0` + `duckdb` CLI if missing on host.
     pub auto_install_tools: bool,
+    /// Opt-in: pause in Human Review after generation & `dbt parse` before first `dbt build`.
+    pub pause_for_config_review: bool,
+    /// Relative paths of dbt config/YAML/SQL files edited by a human in-app (protected from silent overwrite).
+    pub human_edited_files: Vec<String>,
+    /// Agent-generated baseline contents keyed by workspace-relative path for in-app Diff view.
+    pub agent_file_snapshots: BTreeMap<String, String>,
     /// Optional DuckDB-inspected schemas captured from the GUI or Phase 1 discovery.
     pub cached_schemas: Vec<DatasetSchemaPreview>,
 }
@@ -224,6 +230,9 @@ impl Default for DataTransformTicketConfig {
             required_tests: vec!["unique".to_string(), "not_null".to_string()],
             extra_constraints: String::new(),
             auto_install_tools: true,
+            pause_for_config_review: false,
+            human_edited_files: Vec::new(),
+            agent_file_snapshots: BTreeMap::new(),
             cached_schemas: Vec::new(),
         }
     }
@@ -270,6 +279,16 @@ pub struct LineageEdge {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ModelDataPreview {
+    pub model_name: String,
+    pub source_path: String,
+    pub row_count: usize,
+    pub columns: Vec<String>,
+    pub sample_rows: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DataTransformRunMetrics {
     pub dbt_version: Option<String>,
     pub duckdb_version: Option<String>,
@@ -281,6 +300,9 @@ pub struct DataTransformRunMetrics {
     pub tests_passed: usize,
     pub tests_failed: usize,
     pub output_parquet_files: Vec<String>,
+    pub model_previews: Vec<ModelDataPreview>,
+    pub output_persistence_warning: Option<String>,
+    pub inline_error_summary: Option<String>,
     pub lineage_edges: Vec<LineageEdge>,
     pub requires_human_approval: bool,
     pub policy_gate_reasons: Vec<String>,
@@ -466,8 +488,54 @@ pub fn detect_data_toolchain() -> DataToolchainStatus {
     }
 }
 
+/// Strips ANSI terminal escape sequences (CSI/OSC) so CLI logs and blocked reasons render cleanly.
+pub fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if c == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Returns a disk-backed temporary directory (`~/.cache/freehand-tmp`) so extracting the
+/// ~343 MB `dbt v2.0` binary does not exhaust small `/tmp` tmpfs mounts.
+fn installer_temp_dir() -> PathBuf {
+    let dir = home_dir()
+        .map(|h| h.join(".cache").join("freehand-tmp"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 /// Installs the official native Rust `dbt v2.0` (Fusion engine) binary.
 pub fn install_dbt_v2() -> Result<String, String> {
+    let tmp_dir = installer_temp_dir();
     let output = if cfg!(windows) {
         Command::new("powershell")
             .args([
@@ -478,6 +546,7 @@ pub fn install_dbt_v2() -> Result<String, String> {
                 "irm https://public.cdn.getdbt.com/fs/install/install.ps1 | iex",
             ])
             .env("PATH", extended_tool_path())
+            .env("TMPDIR", &tmp_dir)
             .output()
             .map_err(|e| format!("Failed to invoke PowerShell to install dbt v2.0: {e}"))?
     } else {
@@ -487,12 +556,23 @@ pub fn install_dbt_v2() -> Result<String, String> {
                 "curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | sh -s -- --update",
             ])
             .env("PATH", extended_tool_path())
+            .env("TMPDIR", &tmp_dir)
             .output()
             .map_err(|e| format!("Failed to invoke shell installer for dbt v2.0: {e}"))?
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    // Even if the installer script exited non-zero (e.g. shell RC update warning),
+    // treat installation as succeeded if `dbt` binary is present and `--version` works.
+    if let Some(bin) = resolve_dbt_binary() {
+        if let Some(ver) = capture_version_line(&bin) {
+            return Ok(format!("{} ({})", strip_ansi_codes(&ver), bin.display()));
+        }
+    }
+
+    let stdout = strip_ansi_codes(&String::from_utf8_lossy(&output.stdout));
+    let stderr = strip_ansi_codes(&String::from_utf8_lossy(&output.stderr));
     if !output.status.success() {
         return Err(format!(
             "dbt v2.0 installation failed (exit {:?}):\n{}\n{}",
@@ -502,12 +582,10 @@ pub fn install_dbt_v2() -> Result<String, String> {
         ));
     }
 
-    let bin = resolve_dbt_binary().ok_or_else(|| {
+    Err(
         "dbt v2.0 installer exited 0, but `dbt` binary was not found on PATH or in ~/.local/bin."
-            .to_string()
-    })?;
-    let ver = capture_version_line(&bin).unwrap_or_else(|| "dbt v2.0 installed".to_string());
-    Ok(format!("{} ({})", ver, bin.display()))
+            .to_string(),
+    )
 }
 
 /// Installs the official `duckdb` CLI binary.
@@ -518,14 +596,24 @@ pub fn install_duckdb_cli() -> Result<String, String> {
                 .to_string(),
         );
     }
+    let tmp_dir = installer_temp_dir();
     let output = Command::new("sh")
         .args(["-c", "curl -fsSL https://install.duckdb.org | sh"])
         .env("PATH", extended_tool_path())
+        .env("TMPDIR", &tmp_dir)
         .output()
         .map_err(|e| format!("Failed to invoke shell installer for DuckDB CLI: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    if let Some(bin) = resolve_duckdb_binary() {
+        if let Some(ver) = capture_version_line(&bin) {
+            return Ok(format!("{} ({})", strip_ansi_codes(&ver), bin.display()));
+        }
+    }
+
+    let stdout = strip_ansi_codes(&String::from_utf8_lossy(&output.stdout));
+    let stderr = strip_ansi_codes(&String::from_utf8_lossy(&output.stderr));
     if !output.status.success() {
         return Err(format!(
             "DuckDB CLI installation failed (exit {:?}):\n{}\n{}",
@@ -535,12 +623,10 @@ pub fn install_duckdb_cli() -> Result<String, String> {
         ));
     }
 
-    let bin = resolve_duckdb_binary().ok_or_else(|| {
+    Err(
         "DuckDB CLI installer exited 0, but `duckdb` binary was not found on PATH or in ~/.duckdb/cli/latest."
-            .to_string()
-    })?;
-    let ver = capture_version_line(&bin).unwrap_or_else(|| "duckdb installed".to_string());
-    Ok(format!("{} ({})", ver, bin.display()))
+            .to_string(),
+    )
 }
 
 /// Ensures both `dbt` and `duckdb` are installed, auto-installing whichever is missing.
@@ -1058,6 +1144,45 @@ pub fn evaluate_policy_command(
         }
     }
 
+    // 2b. Protect human-edited locked files from silent overwrite by the agent.
+    for locked_rel in &cfg.human_edited_files {
+        let norm_locked = locked_rel
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_ascii_lowercase();
+        let abs_locked = resolve_workspace_path(workspace_dir, locked_rel)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let file_name = Path::new(locked_rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        for line in &command_lines {
+            let line_lower = line.to_ascii_lowercase();
+            let touches_locked = (!norm_locked.is_empty() && line_lower.contains(&norm_locked))
+                || (!abs_locked.is_empty() && line_lower.contains(&abs_locked))
+                || (!file_name.is_empty() && line_lower.contains(&file_name));
+            if touches_locked {
+                let mutates = line_lower.contains(" >")
+                    || line_lower.contains(">>")
+                    || line_lower.contains("tee ")
+                    || line_lower.contains("rm ")
+                    || line_lower.contains("mv ")
+                    || line_lower.contains("cp ")
+                    || line_lower.contains("sed -i")
+                    || line_lower.contains("truncate ");
+                if mutates {
+                    return PolicyDecision::Deny(format!(
+                        "File `{locked_rel}` is locked by human edit. Preserve this file (or ask the user to unlock it) instead of overwriting it."
+                    ));
+                }
+            }
+        }
+    }
+
     // 3. Approval-gated operations (`--target prod`, `-t prod`, DDL mutations).
     if exec_lower.contains("dbt ")
         && (exec_lower.contains("--target prod")
@@ -1208,6 +1333,50 @@ pub fn run_dbt_pipeline(
     result
 }
 
+/// Runs only `dbt parse --write-index --no-write-json` (used for the opt-in Config Review pause gate).
+pub fn run_dbt_parse_only(
+    workspace_dir: &Path,
+    cfg: &DataTransformTicketConfig,
+) -> DbtPipelineResult {
+    let target = DbtTarget::Dev;
+    let target_str = target.label();
+    let mut result = DbtPipelineResult::default();
+    result.metrics.target_executed = target_str.to_string();
+    result.metrics.last_run_at = chrono_like_timestamp();
+
+    let toolchain = detect_data_toolchain();
+    result.metrics.dbt_version = toolchain.dbt_version.clone();
+    result.metrics.duckdb_version = toolchain.duckdb_version.clone();
+
+    let Some(dbt_bin) = toolchain.dbt_path else {
+        let msg = "dbt v2.0 binary (`dbt`) not found on PATH or ~/.local/bin.".to_string();
+        result.error = Some(msg.clone());
+        result.combined_log = msg.clone();
+        result.metrics.last_command_output = msg;
+        return result;
+    };
+
+    let project_dir = resolve_workspace_path(workspace_dir, &cfg.dbt_project_dir);
+    let profiles_dir = project_dir.to_string_lossy().to_string();
+    let parse_args = vec![
+        "parse".to_string(),
+        "--write-index".to_string(),
+        "--no-write-json".to_string(),
+        "--profiles-dir".to_string(),
+        profiles_dir,
+        "--target".to_string(),
+        target_str.to_string(),
+    ];
+    let (parse_ok, parse_out) = run_single_dbt_cmd(&dbt_bin, &project_dir, &parse_args);
+    let logs = vec![format!("$ dbt {}\n{}", parse_args.join(" "), parse_out)];
+    result.metrics.parse_passed = parse_ok;
+    if !parse_ok {
+        result.error = Some("`dbt parse` failed. Inspect inline error details below.".to_string());
+    }
+    finalize_pipeline_result(workspace_dir, cfg, target, logs, &mut result);
+    result
+}
+
 fn finalize_pipeline_result(
     workspace_dir: &Path,
     cfg: &DataTransformTicketConfig,
@@ -1217,6 +1386,12 @@ fn finalize_pipeline_result(
 ) {
     result.metrics.lineage_edges = extract_dbt_lineage(workspace_dir, cfg);
     result.metrics.output_parquet_files = list_output_parquet_files(workspace_dir, cfg);
+
+    if result.metrics.build_passed {
+        let (previews, persistence_warn) = inspect_output_data_previews(workspace_dir, cfg);
+        result.metrics.model_previews = previews;
+        result.metrics.output_persistence_warning = persistence_warn;
+    }
 
     let mut gate_reasons = Vec::new();
     if cfg.dbt_target == DbtTarget::Prod && target != DbtTarget::Prod {
@@ -1231,7 +1406,15 @@ fn finalize_pipeline_result(
     result.metrics.requires_human_approval = !gate_reasons.is_empty();
     result.metrics.policy_gate_reasons = gate_reasons;
 
-    let combined = logs.join("\n\n");
+    let combined = strip_ansi_codes(&logs.join("\n\n"));
+    if !result.metrics.all_checks_passed() || result.error.is_some() {
+        let summary = extract_dbt_error_summary(&combined);
+        if !summary.is_empty() {
+            result.metrics.inline_error_summary = Some(summary);
+        }
+    } else {
+        result.metrics.inline_error_summary = None;
+    }
     result.combined_log = truncate_str(&combined, MAX_CMD_OUTPUT_CHARS);
     result.metrics.last_command_output = truncate_str(&combined, 4000);
 }
@@ -1244,8 +1427,8 @@ fn run_single_dbt_cmd(dbt_bin: &Path, project_dir: &Path, args: &[String]) -> (b
         .output()
     {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = strip_ansi_codes(&String::from_utf8_lossy(&out.stdout));
+            let stderr = strip_ansi_codes(&String::from_utf8_lossy(&out.stderr));
             let mut combined = stdout.trim().to_string();
             if !stderr.trim().is_empty() {
                 if !combined.is_empty() {
@@ -1259,15 +1442,67 @@ fn run_single_dbt_cmd(dbt_bin: &Path, project_dir: &Path, args: &[String]) -> (b
     }
 }
 
-/// Parses model and test pass/fail counts from `dbt build` output.
+/// Extracts concise, ANSI-stripped error lines (including file:line and dbt error codes)
+/// for inline display beside the in-app config editor and targeted agent feedback.
+pub fn extract_dbt_error_summary(output: &str) -> String {
+    let clean = strip_ansi_codes(output);
+    let mut picked = Vec::new();
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_err = lower.starts_with("error:")
+            || lower.contains("error:")
+            || lower.contains("unusedconfigkey")
+            || lower.contains("no files found")
+            || lower.contains("compilation error")
+            || lower.contains("database error")
+            || lower.contains("runtime error")
+            || lower.contains("syntax error")
+            || lower.contains("binder error")
+            || lower.contains("catalog error")
+            || lower.starts_with("failed ")
+            || lower.starts_with("fail ")
+            || lower.contains("--> ");
+        if is_err && !picked.iter().any(|p| p == trimmed) {
+            picked.push(trimmed.to_string());
+            if picked.len() >= 10 {
+                break;
+            }
+        }
+    }
+    if picked.is_empty() {
+        clean
+            .lines()
+            .rev()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("$ dbt"))
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        picked.join("\n")
+    }
+}
+
+/// Parses model and test pass/fail counts from both `dbt v2.0` (Fusion) and `dbt v1` output.
 pub fn parse_dbt_build_counts(output: &str) -> (usize, usize, usize) {
+    let clean = strip_ansi_codes(output);
     let mut models_built = 0usize;
     let mut tests_passed = 0usize;
     let mut tests_failed = 0usize;
+    let mut fusion_success_total = 0usize;
+    let mut fusion_failed_total = 0usize;
 
-    for line in output.lines() {
+    for line in clean.lines() {
         let lower = line.to_ascii_lowercase();
-        // Summary line format: "Done. PASS=4 WARN=0 ERROR=0 SKIP=0 TOTAL=4"
+
+        // dbt v1 summary line: "Done. PASS=4 WARN=0 ERROR=0 SKIP=0 TOTAL=4"
         if lower.contains("pass=") && (lower.contains("error=") || lower.contains("fail=")) {
             if let Some(fail_n) = extract_kv_usize(&lower, "error=")
                 .or_else(|| extract_kv_usize(&lower, "fail="))
@@ -1275,36 +1510,70 @@ pub fn parse_dbt_build_counts(output: &str) -> (usize, usize, usize) {
                 tests_failed = tests_failed.max(fail_n);
             }
         }
-        // Per-node status lines (e.g., "OK created sql table model ...", "PASS unique_...")
-        if (lower.contains(" ok ")
-            || lower.starts_with("ok ")
-            || lower.contains("created sql")
-            || lower.contains("success "))
-            && (lower.contains("model") || lower.contains("created sql"))
-        {
-            models_built += 1;
+
+        // dbt v2.0 Fusion summary line: e.g. "Finished 'build' ... [12 total | 12 success]"
+        // or "12 total | 10 success | 2 failed"
+        if lower.contains("total") && (lower.contains("success") || lower.contains("failed") || lower.contains("error")) {
+            if let Some(s) = extract_number_before(&lower, "success") {
+                fusion_success_total = fusion_success_total.max(s);
+            }
+            if let Some(f) = extract_number_before(&lower, "failed")
+                .or_else(|| extract_number_before(&lower, "error"))
+            {
+                fusion_failed_total = fusion_failed_total.max(f);
+            }
         }
-        let is_test_line = lower.contains("test")
+
+        let is_test_line = lower.contains(" test ")
+            || lower.contains("test.")
+            || lower.contains("unit_test")
             || lower.contains("unique_")
             || lower.contains("not_null_")
             || lower.contains("accepted_values_")
-            || lower.contains("relationships_");
-        if (lower.contains(" pass ") || lower.starts_with("pass ")) && is_test_line {
+            || lower.contains("relationships_")
+            || (lower.contains("test") && !lower.contains("latest"));
+
+        let is_model_line = (lower.contains("model") || lower.contains("created sql")) && !is_test_line;
+
+        // Per-node pass lines (both dbt v1 and dbt v2.0 Fusion: "Succeeded [0.04s] model ...", "Succeeded [0.02s] test ...")
+        let is_succeeded = lower.contains("succeeded")
+            || lower.contains(" ok ")
+            || lower.starts_with("ok ")
+            || lower.contains("created sql")
+            || lower.contains("success ");
+        let is_passed = lower.contains(" pass ")
+            || lower.starts_with("pass ")
+            || lower.contains("succeeded")
+            || lower.contains("passed ");
+        let is_failed = lower.contains(" fail ")
+            || lower.starts_with("fail ")
+            || lower.contains("failed ")
+            || lower.starts_with("failed ")
+            || lower.contains(" error ");
+
+        if is_succeeded && is_model_line {
+            models_built += 1;
+        }
+        if is_passed && is_test_line && !is_failed {
             tests_passed += 1;
         }
-        if (lower.contains(" fail ") || lower.starts_with("fail ") || lower.contains(" error "))
-            && is_test_line
-        {
+        if is_failed && (is_test_line || is_model_line) {
             tests_failed += 1;
         }
     }
 
-    // Fallback when dbt prints only a compact summary line like "PASS=5 ERROR=0"
+    tests_failed = tests_failed.max(fusion_failed_total);
+
+    // Fallback when dbt v2.0 Fusion printed only the compact summary (e.g. "12 total | 12 success")
     if models_built == 0 && tests_passed == 0 {
-        for line in output.lines() {
-            let lower = line.to_ascii_lowercase();
-            if let Some(pass_n) = extract_kv_usize(&lower, "pass=") {
-                tests_passed = pass_n;
+        if fusion_success_total > 0 {
+            tests_passed = fusion_success_total;
+        } else {
+            for line in clean.lines() {
+                let lower = line.to_ascii_lowercase();
+                if let Some(pass_n) = extract_kv_usize(&lower, "pass=") {
+                    tests_passed = pass_n;
+                }
             }
         }
     }
@@ -1312,11 +1581,216 @@ pub fn parse_dbt_build_counts(output: &str) -> (usize, usize, usize) {
     (models_built, tests_passed, tests_failed)
 }
 
+fn extract_number_before(line: &str, keyword: &str) -> Option<usize> {
+    let idx = line.find(keyword)?;
+    let before = line[..idx].trim_end();
+    let tok = before
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("");
+    tok.parse::<usize>().ok()
+}
+
 fn extract_kv_usize(line: &str, key: &str) -> Option<usize> {
     let idx = line.find(key)?;
     let rest = &line[idx + key.len()..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<usize>().ok()
+}
+
+/// Inspects materialized Parquet outputs (or DuckDB files) via `duckdb` for row counts and sample rows,
+/// and detects relative-path drift (e.g. files accidentally written inside `<dbt_project_dir>/<output_lake_dir>`).
+pub fn inspect_output_data_previews(
+    workspace_dir: &Path,
+    cfg: &DataTransformTicketConfig,
+) -> (Vec<ModelDataPreview>, Option<String>) {
+    let parquet_files = list_output_parquet_files(workspace_dir, cfg);
+    let mut previews = Vec::new();
+
+    if let Some(duckdb_bin) = resolve_duckdb_binary() {
+        for rel in parquet_files.iter().take(6) {
+            let full = resolve_workspace_path(workspace_dir, rel);
+            let escaped = full.to_string_lossy().replace('\'', "''");
+            let model_name = full
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model")
+                .to_string();
+
+            let count_sql = format!("SELECT COUNT(*) AS cnt FROM read_parquet('{escaped}')");
+            let row_count = Command::new(&duckdb_bin)
+                .args(["-json", "-c", &count_sql])
+                .env("PATH", extended_tool_path())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                .and_then(|v| v.as_array()?.first()?.get("cnt")?.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(0);
+
+            let sample_sql = format!("SELECT * FROM read_parquet('{escaped}') LIMIT 5");
+            let (columns, sample_rows) = Command::new(&duckdb_bin)
+                .args(["-json", "-c", &sample_sql])
+                .env("PATH", extended_tool_path())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                .map(|v| json_rows_to_table(&v))
+                .unwrap_or_default();
+
+            previews.push(ModelDataPreview {
+                model_name,
+                source_path: rel.clone(),
+                row_count,
+                columns,
+                sample_rows,
+            });
+        }
+    }
+
+    let warning = if parquet_files.is_empty() {
+        // Check if relative-path drift wrote files under <dbt_project_dir>/<output_lake_dir>
+        let drifted_dir = resolve_workspace_path(workspace_dir, &cfg.dbt_project_dir)
+            .join(cfg.output_lake_dir.trim_start_matches("./"));
+        let mut drifted = Vec::new();
+        if drifted_dir.exists() && drifted_dir != resolve_workspace_path(workspace_dir, &cfg.output_lake_dir) {
+            collect_ext_recursive(workspace_dir, &drifted_dir, "parquet", &mut drifted, 0);
+        }
+        if !drifted.is_empty() {
+            Some(format!(
+                "Relative-path drift detected: {} Parquet file(s) landed in `{}` instead of `{}`. Anchor `catalogs.yml` / post-hooks with `../{}` or absolute paths.",
+                drifted.len(),
+                drifted_dir.strip_prefix(workspace_dir).unwrap_or(&drifted_dir).display(),
+                cfg.output_lake_dir,
+                cfg.output_lake_dir
+            ))
+        } else {
+            Some(format!(
+                "No persisted Parquet files found under `{}`. If `profiles.yml` uses `path: \":memory:\"` without DuckLake `+catalog_name` or Parquet export post-hooks, built tables are ephemeral and not persisted to disk.",
+                cfg.output_lake_dir
+            ))
+        }
+    } else {
+        None
+    };
+
+    (previews, warning)
+}
+
+fn json_rows_to_table(val: &serde_json::Value) -> (Vec<String>, Vec<Vec<String>>) {
+    let Some(arr) = val.as_array() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(first_obj) = arr.first().and_then(|v| v.as_object()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let columns: Vec<String> = first_obj.keys().cloned().collect();
+    let mut rows = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let row = columns
+            .iter()
+            .map(|c| match obj.get(c) {
+                Some(serde_json::Value::String(s)) => truncate_str(s, 36),
+                Some(serde_json::Value::Null) | None => "NULL".to_string(),
+                Some(other) => truncate_str(&other.to_string(), 36),
+            })
+            .collect();
+        rows.push(row);
+    }
+    (columns, rows)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YamlLintIssue {
+    pub line: usize,
+    pub is_error: bool,
+    pub message: String,
+}
+
+/// Lightweight pre-save YAML & dbt v2.0 linter for the in-app config editor.
+pub fn lint_dbt_file(rel_path: &str, content: &str) -> Vec<YamlLintIssue> {
+    let lower_path = rel_path.to_ascii_lowercase();
+    if !lower_path.ends_with(".yml") && !lower_path.ends_with(".yaml") {
+        return Vec::new();
+    }
+    let mut issues = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.contains('\t') {
+            issues.push(YamlLintIssue {
+                line: line_no,
+                is_error: true,
+                message: "Tab character found in YAML — use spaces for indentation.".to_string(),
+            });
+        }
+        // Check unclosed double/single quotes on a single YAML line (ignoring escaped quotes)
+        let dq = trimmed.matches('"').count();
+        if dq % 2 != 0 && !trimmed.contains("{{") {
+            issues.push(YamlLintIssue {
+                line: line_no,
+                is_error: true,
+                message: "Unclosed double quote in YAML line.".to_string(),
+            });
+        }
+        // Flag dbt v1 top-level `meta:` on sources/models (dbt v2.0 Fusion requires `config: { meta: ... }`)
+        if trimmed.starts_with("meta:") && (lower_path.contains("source") || lower_path.contains("schema")) {
+            issues.push(YamlLintIssue {
+                line: line_no,
+                is_error: false,
+                message: "dbt v2.0 Fusion rejects top-level `meta:` on sources/models; nest under `config: { meta: ... }`.".to_string(),
+            });
+        }
+        // Flag `identifier:` containing a file path or extension (common dbt+DuckDB mistake)
+        if let Some(rest) = trimmed.strip_prefix("identifier:") {
+            let val = rest.trim().trim_matches(['\'', '"']);
+            if val.contains('/')
+                || val.ends_with(".csv")
+                || val.ends_with(".parquet")
+                || val.ends_with(".json")
+                || val.ends_with(".jsonl")
+            {
+                issues.push(YamlLintIssue {
+                    line: line_no,
+                    is_error: true,
+                    message: format!(
+                        "`identifier: {val}` looks like a file path. In dbt v2.0 + DuckDB, use `config: {{ external_location: \"{val}\" }}` instead."
+                    ),
+                });
+            }
+        }
+    }
+    issues
+}
+
+/// Computes a simple line-by-line diff (`' '` unchanged, `'-'` removed, `'+'` added)
+/// between the agent's original file snapshot and the user's current buffer.
+pub fn compute_simple_diff(original: &str, current: &str) -> Vec<(char, String)> {
+    let orig_lines: Vec<&str> = original.lines().collect();
+    let curr_lines: Vec<&str> = current.lines().collect();
+    let mut out = Vec::new();
+    let max_len = orig_lines.len().max(curr_lines.len());
+    for i in 0..max_len {
+        match (orig_lines.get(i), curr_lines.get(i)) {
+            (Some(a), Some(b)) if a == b => out.push((' ', (*a).to_string())),
+            (Some(a), Some(b)) => {
+                out.push(('-', (*a).to_string()));
+                out.push(('+', (*b).to_string()));
+            }
+            (Some(a), None) => out.push(('-', (*a).to_string())),
+            (None, Some(b)) => out.push(('+', (*b).to_string())),
+            (None, None) => {}
+        }
+    }
+    out
 }
 
 /// Extracts DAG lineage edges from dbt v2.0 `target/info_schema/v1/*.parquet` (via DuckDB)
@@ -1821,5 +2295,83 @@ mod tests {
             resolve_data_url_filename("https://example.com/events", Some("application/x-ndjson")),
             "events.jsonl"
         );
+    }
+
+    #[test]
+    fn strips_ansi_escape_codes_cleanly() {
+        let raw = "\x1b[0;90mInstalling dbt...\x1b[0m\n\x1b[1;31merror:\x1b[0m UnusedConfigKey";
+        assert_eq!(
+            strip_ansi_codes(raw),
+            "Installing dbt...\nerror: UnusedConfigKey"
+        );
+    }
+
+    #[test]
+    fn parses_dbt_v2_fusion_and_v1_build_counts() {
+        let fusion_out = "\
+Succeeded [0.02s] model.shop.stg_orders
+Succeeded [0.02s] model.shop.stg_customers
+Succeeded [0.05s] model.shop.daily_revenue
+Succeeded [0.01s] test.shop.unique_daily_revenue_order_date
+Succeeded [0.01s] test.shop.not_null_daily_revenue_order_date
+Finished 'build' target 'dev' with 0 errors [5 total | 5 success]
+";
+        let (models, tests_ok, tests_fail) = parse_dbt_build_counts(fusion_out);
+        assert_eq!(models, 3);
+        assert_eq!(tests_ok, 2);
+        assert_eq!(tests_fail, 0);
+
+        let compact_fusion = "Finished 'build' [12 total | 12 success]";
+        let (_, compact_ok, compact_fail) = parse_dbt_build_counts(compact_fusion);
+        assert_eq!(compact_ok, 12);
+        assert_eq!(compact_fail, 0);
+    }
+
+    #[test]
+    fn lints_dbt_yaml_for_tabs_v1_meta_and_file_path_identifier() {
+        let bad_sources = "\
+version: 2
+sources:
+  - name: raw
+    tables:
+\t- name: orders
+      identifier: ../data/raw/orders.csv
+      meta:
+        owner: analytics
+";
+        let issues = lint_dbt_file("dbt_project/models/staging/_sources.yml", bad_sources);
+        assert!(issues.iter().any(|i| i.message.contains("Tab character")));
+        assert!(issues.iter().any(|i| i.message.contains("external_location")));
+        assert!(issues.iter().any(|i| i.message.contains("config: { meta:")));
+    }
+
+    #[test]
+    fn policy_gate_protects_human_locked_files_from_agent_overwrite() {
+        let tmp = tempdir().unwrap();
+        let cfg = DataTransformTicketConfig {
+            human_edited_files: vec!["dbt_project/models/staging/_sources.yml".to_string()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_policy_command(
+                "cat > dbt_project/models/staging/_sources.yml << 'EOF'\nversion: 2\nEOF",
+                tmp.path(),
+                &cfg
+            ),
+            PolicyDecision::Deny(_)
+        ));
+        assert_eq!(
+            evaluate_policy_command("cat dbt_project/models/staging/_sources.yml", tmp.path(), &cfg),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn computes_simple_diff_between_agent_and_human_versions() {
+        let diff = compute_simple_diff("a\nold_line\nc\n", "a\nnew_line\nc\n");
+        assert!(diff.contains(&(' ', "a".to_string())));
+        assert!(diff.contains(&('-', "old_line".to_string())));
+        assert!(diff.contains(&('+', "new_line".to_string())));
+        assert!(diff.contains(&(' ', "c".to_string())));
     }
 }
